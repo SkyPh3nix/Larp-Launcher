@@ -1,6 +1,6 @@
 # LARP Launcher
 
-A small Windows launcher with auto-update for [LARP](https://git.gtahub.st/github/gamingwithhomie--larp) (Community Enhanced Fork). LARP ships new releases several times a day. This launcher keeps your install up to date and starts the game in one click. It never touches your saves, your shader cache or your settings.
+A small Windows launcher with auto-update for [LARP](https://git.gtahub.st/github/gamingwithhomie--larp) (Community Enhanced Fork). LARP ships new releases several times a day. This launcher keeps your install up to date and starts the game in one click. It never touches your saves or your settings, and clears the shader cache only when a release makes it unusable. The interface is in English or French and follows your Windows language.
 
 ![single window: version, Play Series X / Series S, update log](docs/screenshot.png)
 
@@ -18,11 +18,11 @@ When it opens (it can be turned off), the launcher:
 4. checks the download size and the **SHA-256** published in the release notes, and stops if they do not match;
 5. extracts to a staging folder, backs up every file it is about to replace, then copies everything over: `larp.exe`, `shader-replace`, scripts, and with FULL also DLSS/FSR/D3D12. You don't need to know what changed between versions.
 
-**Never touched:** `data\` (saves), `cache\` (compiled shaders), `logs\`, `options.ini`, `controls.ini`, `game-dir.txt`.
+**Never touched:** `data\` (saves), `logs\`, `options.ini`, `controls.ini`, `game-dir.txt`. `cache\` is only cleaned as described in [Shader cache cleanup](#shader-cache-cleanup).
 
 `bin\shader-replace\` is the one folder it replaces as a whole, because every zip ships it complete. Shader overrides from an older version cannot stay behind.
 
-If a copy fails halfway, the launcher puts the previous files back. **Revert** restores the version you had before the last update.
+If a copy fails halfway, the launcher puts the previous files back. **Revert update** restores the version you had before the last update.
 
 ### Shader cache cleanup
 
@@ -55,13 +55,13 @@ You still need your own copy of the game. Neither LARP nor this launcher contain
 | Play · Series X / Series S | runs `series-x.cmd` / `series-s.cmd` from your install |
 | Check for updates | checks for a new release and installs it |
 | Reinstall (FULL) | downloads the full zip again and installs it over your files (your settings and saves are kept) |
-| Revert | restores the files from before the last update |
+| Revert update | restores the files from before the last update |
 | Notes | opens the release notes of the latest version |
 | Game folder… | picks `game_scarlett_master.exe` |
 | Open LARP folder | opens the install folder in Explorer |
 | Clear shader cache | deletes `cache\shaders` and `cache\pipelines` after asking (the next launch recompiles them) |
 
-> The interface is in French for now.
+The interface is in French when Windows is in French, and in English otherwise. Set `language` in `launcher.ini` to force one.
 
 ## Settings: `launcher.ini`
 
@@ -77,6 +77,7 @@ The launcher creates `launcher.ini` next to the exe the first time it runs.
 | `close_on_play` | `1` | close the launcher once the game starts |
 | `require_hash` | `0` | `1` to refuse a zip whose SHA-256 is missing from the release notes |
 | `auto_clear_cache` | `1` | after an update marked "Shader Cache Impact: FULL", delete the old shader cache |
+| `language` | `auto` | `auto` (follows Windows), `en` or `fr` |
 
 ## Command line
 
@@ -94,11 +95,11 @@ Each run is also logged to `launcher.log`, next to the exe.
 
 Next to the install folder, in `CNF-Larp\.larp-launcher\`:
 
-- `backup\`: the files replaced by the last update (used by **Revert**);
+- `backup\`: the files replaced by the last update (used by **Revert update**);
 - `installed.txt`: the last version installed, its zip and SHA-256;
 - `staging\` and the downloaded zip: only during an update.
 
-**Revert** restores the program files only. If the update cleared the shader cache, the old version recompiles it.
+**Revert update** restores the program files only. If the update cleared the shader cache, the old version recompiles it.
 
 ## Build from source
 

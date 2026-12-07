@@ -29,6 +29,21 @@ using System.Windows.Forms;
 
 namespace LarpLauncher
 {
+    // ---------------------------------------------------------------- language: French or English
+    static class Lang
+    {
+        public static bool Fr;
+
+        // "auto" follows the Windows display language: French for fr-*, English for everything else.
+        public static void Set(string setting)
+        {
+            setting = (setting ?? "auto").ToLowerInvariant();
+            Fr = setting == "fr" || (setting != "en" && CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "fr");
+        }
+
+        public static string T(string fr, string en) { return Fr ? fr : en; }
+    }
+
     // ---------------------------------------------------------------- settings (launcher.ini next to the exe)
     class Settings
     {
@@ -40,6 +55,7 @@ namespace LarpLauncher
         public bool CloseOnPlay = true;
         public bool RequireHash = false;        // refuse an update whose SHA-256 is missing from the release notes
         public bool AutoClearCache = true;      // clear cache\shaders + cache\pipelines after an update the notes mark "Cache Impact: FULL"
+        public string Language = "auto";        // auto | en | fr
 
         public string FilePath;
 
@@ -65,6 +81,7 @@ namespace LarpLauncher
                     case "close_on_play": s.CloseOnPlay = Bool(v); break;
                     case "require_hash": s.RequireHash = Bool(v); break;
                     case "auto_clear_cache": s.AutoClearCache = Bool(v); break;
+                    case "language": s.Language = v.ToLowerInvariant(); break;
                 }
             }
             return s;
@@ -94,6 +111,8 @@ namespace LarpLauncher
             sb.AppendLine("; 1 = after an update whose release notes say \"Shader Cache Impact: FULL\", delete cache\\shaders and");
             sb.AppendLine(";     cache\\pipelines (no longer usable, several GB). cache\\dstorage and cache\\images are kept.");
             sb.AppendLine("auto_clear_cache = " + B(AutoClearCache));
+            sb.AppendLine("; auto (follows the Windows language), en or fr.");
+            sb.AppendLine("language = " + Language);
             File.WriteAllText(FilePath, sb.ToString(), new UTF8Encoding(false));
         }
     }
@@ -219,6 +238,7 @@ namespace LarpLauncher
         static readonly string[] NeverTouch = { "cache/", "data/", "logs/" };
 
         public Updater(Settings s) { S = s; }
+        static string L(string fr, string en) { return Lang.T(fr, en); }
 
         public string Root { get { return Path.GetDirectoryName(Path.GetFullPath(S.InstallDir).TrimEnd('\\')); } }
         public string Work { get { return Path.Combine(Root, ".larp-launcher"); } }
@@ -335,11 +355,11 @@ namespace LarpLauncher
                                     .OrderBy(r => r.Version).FirstOrDefault();
                 if (full1 != null) plan.CacheFullAt = full1.Version.Tag;
             }
-            if (forceFull) plan.Why = "réinstallation complète demandée";
-            else if (inst == null) plan.Why = "première installation (" + (flavor == "amd" ? "AMD" : "NVIDIA") + ")";
-            else if (cur == null) plan.Why = "version installée inconnue";
-            else if (full) plan.Why = cur.Tag + " n'est pas la version juste avant " + latest.Version.Tag + " : archive complète";
-            else plan.Why = cur.Tag + " -> " + latest.Version.Tag + " : archive de mise à jour";
+            if (forceFull) plan.Why = L("réinstallation complète demandée", "full reinstall requested");
+            else if (inst == null) plan.Why = L("première installation (", "first install (") + (flavor == "amd" ? "AMD" : "NVIDIA") + ")";
+            else if (cur == null) plan.Why = L("version installée inconnue", "installed version unknown");
+            else if (full) plan.Why = cur.Tag + L(" n'est pas la version juste avant ", " is not the release just before ") + latest.Version.Tag + L(" : archive complète", ": full archive");
+            else plan.Why = cur.Tag + " -> " + latest.Version.Tag + L(" : archive de mise à jour", ": update archive");
             return plan;
         }
 
@@ -350,39 +370,39 @@ namespace LarpLauncher
 
         public void Apply(Plan plan)
         {
-            if (LarpRunning()) throw new Exception("larp.exe est en cours d'exécution : ferme le jeu avant de mettre à jour.");
+            if (LarpRunning()) throw new Exception(L("larp.exe est en cours d'exécution : ferme le jeu avant de mettre à jour.", "larp.exe is running: close the game before updating."));
             Directory.CreateDirectory(Work);
             string zip = Path.Combine(Work, plan.Asset.Name);
             string staging = Path.Combine(Work, "staging");
             string backup = Path.Combine(Work, "backup");
 
             // 1. download
-            Log("Téléchargement de " + plan.Asset.Name + " (" + (plan.Asset.Size / 1048576.0).ToString("0.0", CultureInfo.InvariantCulture) + " Mo)");
+            Log(L("Téléchargement de ", "Downloading ") + plan.Asset.Name + " (" + (plan.Asset.Size / 1048576.0).ToString("0.0", CultureInfo.InvariantCulture) + L(" Mo)", " MB)"));
             Download(plan.Asset.Url, zip, plan.Asset.Size);
             long got = new FileInfo(zip).Length;
             if (plan.Asset.Size > 0 && got != plan.Asset.Size)
-                throw new Exception("taille reçue " + got + " au lieu de " + plan.Asset.Size + " : téléchargement incomplet");
+                throw new Exception(L("taille reçue ", "received size ") + got + L(" au lieu de ", " instead of ") + plan.Asset.Size + L(" : téléchargement incomplet", ": incomplete download"));
 
             // 2. verify
-            Progress(-1, "Vérification SHA-256");
+            Progress(-1, L("Vérification SHA-256", "Checking SHA-256"));
             string sha = Sha256(zip);
             if (plan.Hash != null)
             {
-                if (sha != plan.Hash) { File.Delete(zip); throw new Exception("SHA-256 différent de celui des notes de version :\n attendu " + plan.Hash + "\n reçu    " + sha); }
-                Log("SHA-256 conforme aux notes de version.");
+                if (sha != plan.Hash) { File.Delete(zip); throw new Exception(L("SHA-256 différent de celui des notes de version :\n attendu ", "SHA-256 differs from the release notes:\n expected ") + plan.Hash + L("\n reçu    ", "\n got      ") + sha); }
+                Log(L("SHA-256 conforme aux notes de version.", "SHA-256 matches the release notes."));
             }
-            else if (S.RequireHash) throw new Exception("pas de SHA-256 pour " + plan.Asset.Name + " dans les notes de version (require_hash = 1)");
-            else Log("Attention : pas de SHA-256 dans les notes pour ce fichier, vérification sautée. Reçu " + sha);
+            else if (S.RequireHash) throw new Exception(L("pas de SHA-256 pour ", "no SHA-256 for ") + plan.Asset.Name + L(" dans les notes de version (require_hash = 1)", " in the release notes (require_hash = 1)"));
+            else Log(L("Attention : pas de SHA-256 dans les notes pour ce fichier, vérification sautée. Reçu ", "Warning: no SHA-256 for this file in the release notes, check skipped. Got ") + sha);
 
             // 3. extract to staging, mapping the folder that holds bin/larp.exe onto the install
-            Progress(-1, "Extraction");
+            Progress(-1, L("Extraction", "Extracting"));
             if (Directory.Exists(staging)) Directory.Delete(staging, true);
             Directory.CreateDirectory(staging);
             var files = Extract(zip, staging);
-            if (!File.Exists(Path.Combine(staging, "bin", "larp.exe"))) throw new Exception("l'archive ne contient pas bin\\larp.exe");
+            if (!File.Exists(Path.Combine(staging, "bin", "larp.exe"))) throw new Exception(L("l'archive ne contient pas bin\\larp.exe", "the archive has no bin\\larp.exe"));
 
             // 4. back up what will be replaced, then copy over
-            Progress(-1, "Installation");
+            Progress(-1, L("Installation", "Installing"));
             if (Directory.Exists(backup)) Directory.Delete(backup, true);
             Directory.CreateDirectory(backup);
             string inst = Path.GetFullPath(S.InstallDir);
@@ -418,7 +438,7 @@ namespace LarpLauncher
             }
             catch (Exception ex)
             {
-                Log("Échec pendant la copie (" + ex.Message + "), restauration de l'ancienne version...");
+                Log(L("Échec pendant la copie (", "Copy failed (") + ex.Message + L("), restauration de l'ancienne version...", "), restoring the previous version..."));
                 Rollback(inst, backup, done, srMoved);
                 throw;
             }
@@ -427,10 +447,10 @@ namespace LarpLauncher
             {
                 if (S.AutoClearCache)
                 {
-                    Log("Les notes de " + plan.CacheFullAt + " disent « Shader Cache Impact: FULL » : l'ancien cache de shaders ne sert plus.");
+                    Log(L("Les notes de ", "The release notes of ") + plan.CacheFullAt + L(" disent « Shader Cache Impact: FULL » : l'ancien cache de shaders ne sert plus.", " say \"Shader Cache Impact: FULL\": the old shader cache can no longer be used."));
                     ClearShaderCache();
                 }
-                else Log("Les notes de " + plan.CacheFullAt + " disent que l'ancien cache de shaders ne sert plus ; tu peux le vider (" + Gb(ShaderCacheSize()) + ").");
+                else Log(L("Les notes de ", "The release notes of ") + plan.CacheFullAt + L(" disent que l'ancien cache de shaders ne sert plus ; tu peux le vider (", " say the old shader cache can no longer be used; you can clear it (") + Gb(ShaderCacheSize()) + ").");
             }
 
             File.WriteAllText(Path.Combine(Work, "installed.txt"),
@@ -438,8 +458,8 @@ namespace LarpLauncher
             try { Directory.Delete(staging, true); File.Delete(zip); } catch { }
             bool backedUp = Directory.EnumerateFileSystemEntries(backup).Any();
             if (!backedUp) Directory.Delete(backup, true);
-            Log("Installé : " + plan.Release.Version.Tag + " (" + files.Count + " fichiers)."
-                + (backedUp ? " Sauvegarde de l'ancienne version dans " + backup : ""));
+            Log(L("Installé : ", "Installed: ") + plan.Release.Version.Tag + " (" + files.Count + L(" fichiers).", " files).")
+                + (backedUp ? L(" Sauvegarde de l'ancienne version dans ", " Backup of the previous version in ") + backup : ""));
         }
 
         void Rollback(string inst, string backup, List<string> done, bool srMoved)
@@ -474,15 +494,15 @@ namespace LarpLauncher
 
         public static string Gb(long bytes)
         {
-            return bytes >= 1L << 30 ? (bytes / (double)(1L << 30)).ToString("0.0", CultureInfo.InvariantCulture) + " Go"
-                                     : (bytes / 1048576.0).ToString("0", CultureInfo.InvariantCulture) + " Mo";
+            return bytes >= 1L << 30 ? (bytes / (double)(1L << 30)).ToString("0.0", CultureInfo.InvariantCulture) + L(" Go", " GB")
+                                     : (bytes / 1048576.0).ToString("0", CultureInfo.InvariantCulture) + L(" Mo", " MB");
         }
 
         // Moves the folders aside first (instant, and LARP then starts on an empty cache even if the delete is cut
         // short), then deletes them; a leftover is deleted at the next start (PurgeTrash).
         public void ClearShaderCache()
         {
-            if (LarpRunning()) throw new Exception("larp.exe est en cours d'exécution : ferme le jeu avant de vider le cache.");
+            if (LarpRunning()) throw new Exception(L("larp.exe est en cours d'exécution : ferme le jeu avant de vider le cache.", "larp.exe is running: close the game before clearing the cache."));
             long size = ShaderCacheSize();
             string trash = Path.Combine(Work, "trash-" + DateTime.Now.Ticks);
             Directory.CreateDirectory(trash);
@@ -491,9 +511,9 @@ namespace LarpLauncher
                 string d = Path.Combine(S.InstallDir, "cache", part);
                 if (Directory.Exists(d)) Directory.Move(d, Path.Combine(trash, part));
             }
-            Progress(-1, "Suppression de l'ancien cache (" + Gb(size) + ")…");
+            Progress(-1, L("Suppression de l'ancien cache (", "Deleting the old cache (") + Gb(size) + ")…");
             PurgeTrash();
-            Log("Cache de shaders vidé : " + Gb(size) + " libérés (cache\\shaders et cache\\pipelines). Le prochain lancement recompile.");
+            Log(L("Cache de shaders vidé : ", "Shader cache cleared: ") + Gb(size) + L(" libérés (cache\\shaders et cache\\pipelines). Le prochain lancement recompile.", " freed (cache\\shaders and cache\\pipelines). The next launch recompiles."));
         }
 
         public void PurgeTrash()
@@ -506,9 +526,9 @@ namespace LarpLauncher
         // Restores the backup of the last update (undo).
         public void Restore()
         {
-            if (LarpRunning()) throw new Exception("larp.exe est en cours d'exécution : ferme le jeu d'abord.");
+            if (LarpRunning()) throw new Exception(L("larp.exe est en cours d'exécution : ferme le jeu d'abord.", "larp.exe is running: close the game first."));
             string backup = Path.Combine(Work, "backup");
-            if (!Directory.Exists(backup) || !Directory.EnumerateFileSystemEntries(backup).Any()) throw new Exception("aucune sauvegarde à restaurer");
+            if (!Directory.Exists(backup) || !Directory.EnumerateFileSystemEntries(backup).Any()) throw new Exception(L("aucune sauvegarde à restaurer", "no backup to restore"));
             string inst = Path.GetFullPath(S.InstallDir);
             string bsr = Path.Combine(backup, "bin", "shader-replace");
             if (Directory.Exists(bsr))
@@ -525,7 +545,7 @@ namespace LarpLauncher
                 File.Copy(f, dst, true);
             }
             Directory.Delete(backup, true);
-            Log("Ancienne version restaurée.");
+            Log(L("Ancienne version restaurée.", "Previous version restored."));
         }
 
         List<string> Extract(string zip, string staging)
@@ -538,9 +558,9 @@ namespace LarpLauncher
                 var exe = z.Entries.Select(e => e.FullName.Replace('\\', '/'))
                            .Where(x => x.EndsWith("bin/larp.exe", StringComparison.OrdinalIgnoreCase))
                            .OrderBy(x => x.Length).FirstOrDefault();
-                if (exe == null) throw new Exception("l'archive ne contient pas bin/larp.exe");
+                if (exe == null) throw new Exception(L("l'archive ne contient pas bin/larp.exe", "the archive has no bin/larp.exe"));
                 string prefix = exe.Substring(0, exe.Length - "bin/larp.exe".Length);
-                Log("Racine de l'archive : " + (prefix.Length == 0 ? "(aucune)" : prefix) + "  -> " + S.InstallDir);
+                Log(L("Racine de l'archive : ", "Archive root: ") + (prefix.Length == 0 ? L("(aucune)", "(none)") : prefix) + "  -> " + S.InstallDir);
 
                 int i = 0, n = z.Entries.Count;
                 foreach (var e in z.Entries)
@@ -555,11 +575,11 @@ namespace LarpLauncher
                         && File.Exists(Path.Combine(S.InstallDir, rel))) continue;
                     string relWin = rel.Replace('/', '\\');
                     string dst = Path.GetFullPath(Path.Combine(staging, relWin));
-                    if (!dst.StartsWith(stagingFull, StringComparison.OrdinalIgnoreCase)) throw new Exception("chemin dangereux dans l'archive : " + name);
+                    if (!dst.StartsWith(stagingFull, StringComparison.OrdinalIgnoreCase)) throw new Exception(L("chemin dangereux dans l'archive : ", "unsafe path in the archive: ") + name);
                     Directory.CreateDirectory(Path.GetDirectoryName(dst));
                     e.ExtractToFile(dst, true);
                     files.Add(relWin);
-                    if (i % 20 == 0) Progress(i * 100 / n, "Extraction " + i + "/" + n);
+                    if (i % 20 == 0) Progress(i * 100 / n, L("Extraction ", "Extracting ") + i + "/" + n);
                 }
             }
             return files;
@@ -590,7 +610,7 @@ namespace LarpLauncher
                         lastTick = sw.ElapsedMilliseconds;
                         double mbs = got / 1048576.0 / Math.Max(0.001, sw.Elapsed.TotalSeconds);
                         Progress(total > 0 ? (int)(got * 100 / total) : -1,
-                            string.Format(CultureInfo.InvariantCulture, "Téléchargement {0:0.0} / {1:0.0} Mo  ({2:0.0} Mo/s)", got / 1048576.0, total / 1048576.0, mbs));
+                            string.Format(CultureInfo.InvariantCulture, L("Téléchargement {0:0.0} / {1:0.0} Mo  ({2:0.0} Mo/s)", "Downloading {0:0.0} / {1:0.0} MB  ({2:0.0} MB/s)"), got / 1048576.0, total / 1048576.0, mbs));
                     }
                 }
             }
@@ -624,6 +644,8 @@ namespace LarpLauncher
         static readonly Color Bg = Color.FromArgb(24, 24, 28), Panel2 = Color.FromArgb(36, 36, 42),
             Fg = Color.FromArgb(232, 232, 236), Dim = Color.FromArgb(150, 150, 160), Accent = Color.FromArgb(222, 70, 140);
 
+        static string L(string fr, string en) { return Lang.T(fr, en); }
+
         public MainForm(Settings s, string logPath)
         {
             S = s; logFile = logPath;
@@ -644,8 +666,8 @@ namespace LarpLauncher
             lblLatest = new Label { AutoSize = true, Location = new Point(300, 40), ForeColor = Dim };
             Controls.AddRange(new Control[] { title, sub, lblInstalled, lblLatest });
 
-            btnX = Big("Jouer  ·  Series X", new Point(18, 84), 256);
-            btnS = Big("Jouer  ·  Series S", new Point(286, 84), 256);
+            btnX = Big(L("Jouer  ·  Series X", "Play  ·  Series X"), new Point(18, 84), 256);
+            btnS = Big(L("Jouer  ·  Series S", "Play  ·  Series S"), new Point(286, 84), 256);
             btnX.Click += (o, e) => Play(false);
             btnS.Click += (o, e) => Play(true);
 
@@ -653,38 +675,38 @@ namespace LarpLauncher
             lblStatus = new Label { Location = new Point(18, 162), Size = new Size(524, 20), ForeColor = Dim };
             Controls.AddRange(new Control[] { bar, lblStatus });
 
-            btnCheck = Small("Vérifier les mises à jour", new Point(18, 188), 170);
-            btnFull = Small("Réinstaller (FULL)", new Point(196, 188), 130);
-            btnRestore = Small("Revenir en arrière", new Point(334, 188), 130);
+            btnCheck = Small(L("Vérifier les mises à jour", "Check for updates"), new Point(18, 188), 170);
+            btnFull = Small(L("Réinstaller (FULL)", "Reinstall (FULL)"), new Point(196, 188), 130);
+            btnRestore = Small(L("Revenir en arrière", "Revert update"), new Point(334, 188), 130);
             btnNotes = Small("Notes", new Point(472, 188), 70);
-            btnConfigure = Small("Dossier du jeu…", new Point(18, 224), 170);
-            btnFolder = Small("Ouvrir le dossier LARP", new Point(196, 224), 170);
-            btnCache = Small("Vider le cache shaders", new Point(374, 224), 168);
+            btnConfigure = Small(L("Dossier du jeu…", "Game folder…"), new Point(18, 224), 170);
+            btnFolder = Small(L("Ouvrir le dossier LARP", "Open LARP folder"), new Point(196, 224), 170);
+            btnCache = Small(L("Vider le cache shaders", "Clear shader cache"), new Point(374, 224), 168);
             btnCache.Click += (o, e) => AskClearCache();
             btnCheck.Click += (o, e) => CheckAndUpdate(false, true);
             btnFull.Click += (o, e) =>
             {
-                if (MessageBox.Show(this, "Retélécharger l'archive complète (~130 Mo) et la réinstaller par-dessus ?\nTes réglages, ton cache et tes sauvegardes sont conservés.", Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK)
+                if (MessageBox.Show(this, L("Retélécharger l'archive complète (~130 Mo) et la réinstaller par-dessus ?\nTes réglages, ton cache et tes sauvegardes sont conservés.", "Download the full archive again (~130 MB) and reinstall it over your files?\nYour settings, cache and saves are kept."), Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK)
                     CheckAndUpdate(true, true);
             };
             btnRestore.Click += (o, e) =>
             {
-                if (MessageBox.Show(this, "Remettre les fichiers d'avant la dernière mise à jour ?", Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK)
+                if (MessageBox.Show(this, L("Remettre les fichiers d'avant la dernière mise à jour ?", "Put back the files from before the last update?"), Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK)
                     Run(() => U.Restore(), RefreshInstalled);
             };
             btnNotes.Click += (o, e) => { if (lastLatest != null && lastLatest.HtmlUrl != null) Process.Start(lastLatest.HtmlUrl); };
             btnConfigure.Click += (o, e) => PickGameDir();
             btnFolder.Click += (o, e) => { if (Directory.Exists(S.InstallDir)) Process.Start("explorer.exe", "\"" + S.InstallDir + "\""); };
 
-            chkAuto = Check("MàJ auto à l'ouverture", new Point(18, 262), S.AutoUpdate);
-            chkClose = Check("Fermer en lançant le jeu", new Point(190, 262), S.CloseOnPlay);
-            chkCache = Check("Vider le cache périmé", new Point(374, 262), S.AutoClearCache);
+            chkAuto = Check(L("MàJ auto à l'ouverture", "Auto-update on start"), new Point(18, 262), S.AutoUpdate);
+            chkClose = Check(L("Fermer en lançant le jeu", "Close on launch"), new Point(190, 262), S.CloseOnPlay);
+            chkCache = Check(L("Vider le cache périmé", "Clear stale cache"), new Point(374, 262), S.AutoClearCache);
             chkAuto.CheckedChanged += (o, e) => { S.AutoUpdate = chkAuto.Checked; S.Save(); };
             chkClose.CheckedChanged += (o, e) => { S.CloseOnPlay = chkClose.Checked; S.Save(); };
             chkCache.CheckedChanged += (o, e) => { S.AutoClearCache = chkCache.Checked; S.Save(); };
             var tip = new ToolTip();
-            tip.SetToolTip(chkCache, "Après une mise à jour que les notes de version marquent « Shader Cache Impact: FULL »,\nsupprime cache\\shaders et cache\\pipelines, qui ne servent plus (plusieurs Go).\ncache\\dstorage et cache\\images sont gardés.");
-            tip.SetToolTip(btnCache, "Supprime cache\\shaders et cache\\pipelines. Le prochain lancement recompile les shaders.\nTes sauvegardes (data\\) et cache\\dstorage ne sont pas touchés.");
+            tip.SetToolTip(chkCache, L("Après une mise à jour que les notes de version marquent « Shader Cache Impact: FULL »,\nsupprime cache\\shaders et cache\\pipelines, qui ne servent plus (plusieurs Go).\ncache\\dstorage et cache\\images sont gardés.", "After an update that the release notes mark \"Shader Cache Impact: FULL\",\ndeletes cache\\shaders and cache\\pipelines, which can no longer be used (several GB).\ncache\\dstorage and cache\\images are kept."));
+            tip.SetToolTip(btnCache, L("Supprime cache\\shaders et cache\\pipelines. Le prochain lancement recompile les shaders.\nTes sauvegardes (data\\) et cache\\dstorage ne sont pas touchés.", "Deletes cache\\shaders and cache\\pipelines. The next launch recompiles the shaders.\nYour saves (data\\) and cache\\dstorage are not touched."));
 
             txtLog = new TextBox
             {
@@ -706,20 +728,20 @@ namespace LarpLauncher
         void FirstInstall()
         {
             var r = MessageBox.Show(this,
-                "LARP n'est pas encore installé.\n\nL'installer dans :\n" + S.InstallDir + " ?\n\n" +
-                "Oui : installer ici (~130 Mo)\nNon : choisir un autre dossier (ou un LARP déjà installé)\nAnnuler : ne rien faire",
+                L("LARP n'est pas encore installé.\n\nL'installer dans :\n", "LARP is not installed yet.\n\nInstall it in:\n") + S.InstallDir + L(" ?\n\n", "?\n\n") +
+                L("Oui : installer ici (~130 Mo)\nNon : choisir un autre dossier (ou un LARP déjà installé)\nAnnuler : ne rien faire", "Yes: install here (~130 MB)\nNo: choose another folder (or an existing LARP install)\nCancel: do nothing"),
                 Text, MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
-            if (r == DialogResult.Cancel) { lblStatus.Text = "LARP n'est pas installé : clique sur « Installer LARP »."; return; }
+            if (r == DialogResult.Cancel) { lblStatus.Text = L("LARP n'est pas installé : clique sur « Installer LARP ».", "LARP is not installed: click \"Install LARP\"."); return; }
             if (r == DialogResult.No)
             {
-                using (var fb = new FolderBrowserDialog { Description = "Dossier où installer LARP, ou dossier d'un LARP existant (celui qui contient bin\\larp.exe)", ShowNewFolderButton = true })
+                using (var fb = new FolderBrowserDialog { Description = L("Dossier où installer LARP, ou dossier d'un LARP existant (celui qui contient bin\\larp.exe)", "Folder to install LARP in, or the folder of an existing LARP (the one holding bin\\larp.exe)"), ShowNewFolderButton = true })
                 {
                     if (fb.ShowDialog(this) != DialogResult.OK) return;
                     string dir = fb.SelectedPath;
                     // An existing install is used as is; any other folder gets a Larp\ subfolder, as the zip has.
                     S.InstallDir = File.Exists(Path.Combine(dir, "bin", "larp.exe")) ? dir : Path.Combine(dir, "Larp");
                     S.Save();
-                    AddLog("Dossier d'installation : " + S.InstallDir);
+                    AddLog(L("Dossier d'installation : ", "Install folder: ") + S.InstallDir);
                     RefreshInstalled();
                 }
             }
@@ -730,19 +752,19 @@ namespace LarpLauncher
         {
             if (busy) return;
             SetBusy(true);
-            lblStatus.Text = "Calcul de la taille du cache…"; bar.Style = ProgressBarStyle.Marquee;
+            lblStatus.Text = L("Calcul de la taille du cache…", "Measuring the cache…"); bar.Style = ProgressBarStyle.Marquee;
             Task.Run(() => U.ShaderCacheSize()).ContinueWith(t => Ui(() =>
             {
                 SetBusy(false);
                 lblStatus.Text = "";
                 long size = t.Exception == null ? t.Result : 0;
-                if (size == 0) { AddLog("Le cache de shaders est déjà vide."); return; }
+                if (size == 0) { AddLog(L("Le cache de shaders est déjà vide.", "The shader cache is already empty.")); return; }
                 if (MessageBox.Show(this,
-                        "Supprimer le cache de shaders (" + Updater.Gb(size) + ") ?\n\n" +
-                        "cache\\shaders et cache\\pipelines seront supprimés ; le prochain lancement recompile les shaders (long).\n" +
-                        "Tes sauvegardes (data\\), cache\\dstorage et tes réglages ne sont pas touchés.",
+                        L("Supprimer le cache de shaders (", "Delete the shader cache (") + Updater.Gb(size) + L(") ?\n\n", ")?\n\n") +
+                        L("cache\\shaders et cache\\pipelines seront supprimés ; le prochain lancement recompile les shaders (long).\n", "cache\\shaders and cache\\pipelines will be deleted; the next launch recompiles the shaders (slow).\n") +
+                        L("Tes sauvegardes (data\\), cache\\dstorage et tes réglages ne sont pas touchés.", "Your saves (data\\), cache\\dstorage and your settings are not touched."),
                         Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
-                Run(() => U.ClearShaderCache(), () => { lblStatus.Text = "Cache vidé"; });
+                Run(() => U.ClearShaderCache(), () => { lblStatus.Text = L("Cache vidé", "Cache cleared"); });
             }));
         }
 
@@ -750,8 +772,8 @@ namespace LarpLauncher
         {
             using (var od = new OpenFileDialog
             {
-                Title = "Choisis game_scarlett_master.exe dans le dossier du jeu",
-                Filter = "game_scarlett_master.exe|game_scarlett_master.exe|Programmes (*.exe)|*.exe",
+                Title = L("Choisis game_scarlett_master.exe dans le dossier du jeu", "Select game_scarlett_master.exe in the game folder"),
+                Filter = "game_scarlett_master.exe|game_scarlett_master.exe|" + L("Programmes (*.exe)|*.exe", "Programs (*.exe)|*.exe"),
                 CheckFileExists = true
             })
             {
@@ -759,11 +781,11 @@ namespace LarpLauncher
                 if (od.ShowDialog(this) != DialogResult.OK) return false;
                 if (!string.Equals(Path.GetFileName(od.FileName), "game_scarlett_master.exe", StringComparison.OrdinalIgnoreCase))
                 {
-                    MessageBox.Show(this, "Il faut choisir game_scarlett_master.exe.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(this, L("Il faut choisir game_scarlett_master.exe.", "Please select game_scarlett_master.exe."), Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return false;
                 }
                 U.WriteGameDir(Path.GetDirectoryName(od.FileName));
-                AddLog("Dossier du jeu : " + Path.GetDirectoryName(od.FileName));
+                AddLog(L("Dossier du jeu : ", "Game folder: ") + Path.GetDirectoryName(od.FileName));
                 return true;
             }
         }
@@ -817,13 +839,13 @@ namespace LarpLauncher
         void RefreshInstalled()
         {
             var inst = U.ReadInstalled();
-            btnCheck.Text = inst == null ? "Installer LARP" : "Vérifier les mises à jour";
-            if (inst == null) { lblInstalled.Text = "Installé : rien pour l'instant"; btnX.Enabled = btnS.Enabled = false; return; }
-            lblInstalled.Text = "Installé : " + (inst.Version != null ? inst.Version.Tag : "?") + "  (" + (inst.Flavor == "amd" ? "AMD" : "NVIDIA") + ")";
+            btnCheck.Text = inst == null ? L("Installer LARP", "Install LARP") : L("Vérifier les mises à jour", "Check for updates");
+            if (inst == null) { lblInstalled.Text = L("Installé : rien pour l'instant", "Installed: nothing yet"); btnX.Enabled = btnS.Enabled = false; return; }
+            lblInstalled.Text = L("Installé : ", "Installed: ") + (inst.Version != null ? inst.Version.Tag : "?") + "  (" + (inst.Flavor == "amd" ? "AMD" : "NVIDIA") + ")";
             if (!busy) btnX.Enabled = btnS.Enabled = true;
             string nested = Path.Combine(S.InstallDir, "Larp", "bin", "larp.exe");
             if (File.Exists(nested))
-                AddLog("Note : un dossier Larp\\Larp existe (ancienne extraction au mauvais niveau). Il n'est pas utilisé ; tu peux le supprimer.");
+                AddLog(L("Note : un dossier Larp\\Larp existe (ancienne extraction au mauvais niveau). Il n'est pas utilisé ; tu peux le supprimer.", "Note: a Larp\\Larp folder exists (an old extraction at the wrong level). It is not used; you can delete it."));
         }
 
         void Run(Action work, Action after)
@@ -835,8 +857,8 @@ namespace LarpLauncher
                 if (t.Exception != null)
                 {
                     var ex = t.Exception.GetBaseException();
-                    AddLog("ERREUR : " + ex.Message);
-                    lblStatus.Text = "Erreur : " + ex.Message.Split('\n')[0];
+                    AddLog(L("ERREUR : ", "ERROR: ") + ex.Message);
+                    lblStatus.Text = L("Erreur : ", "Error: ") + ex.Message.Split('\n')[0];
                     bar.Value = 0;
                 }
                 if (after != null) after();
@@ -847,7 +869,7 @@ namespace LarpLauncher
         {
             if (busy) return;
             SetBusy(true);
-            lblStatus.Text = "Recherche de mises à jour…"; bar.Style = ProgressBarStyle.Marquee;
+            lblStatus.Text = L("Recherche de mises à jour…", "Checking for updates…"); bar.Style = ProgressBarStyle.Marquee;
             Task.Run(() =>
             {
                 var inst = U.ReadInstalled();
@@ -855,31 +877,31 @@ namespace LarpLauncher
                 var plan = U.MakePlan(rels, inst, forceFull);
                 Ui(() =>
                 {
-                    if (plan == null) { lblLatest.Text = "Dernière : aucune pour cette carte"; return; }
+                    if (plan == null) { lblLatest.Text = L("Dernière : aucune pour cette carte", "Latest: none for this graphics card"); return; }
                     lastLatest = plan.Release;
-                    lblLatest.Text = "Dernière : " + plan.Release.Version.Tag + "  (" + ShortDate(plan.Release.Published) + ")";
+                    lblLatest.Text = L("Dernière : ", "Latest: ") + plan.Release.Version.Tag + "  (" + ShortDate(plan.Release.Published) + ")";
                 });
-                if (plan == null) { U.Log("Aucune release avec une archive pour cette carte."); return; }
-                if (plan.Asset == null) { U.Progress(100, "À jour (" + plan.Release.Version.Tag + ")"); return; }
-                U.Log("Mise à jour disponible : " + plan.Release.Version.Tag + " — " + plan.Why);
-                if (!install) { U.Progress(0, "Mise à jour " + plan.Release.Version.Tag + " disponible : clique sur « Vérifier les mises à jour »"); return; }
+                if (plan == null) { U.Log(L("Aucune release avec une archive pour cette carte.", "No release has an archive for this graphics card.")); return; }
+                if (plan.Asset == null) { U.Progress(100, L("À jour (", "Up to date (") + plan.Release.Version.Tag + ")"); return; }
+                U.Log(L("Mise à jour disponible : ", "Update available: ") + plan.Release.Version.Tag + " — " + plan.Why);
+                if (!install) { U.Progress(0, L("Mise à jour ", "Update ") + plan.Release.Version.Tag + L(" disponible : clique sur « Vérifier les mises à jour »", " available: click \"Check for updates\"")); return; }
                 U.Apply(plan);
-                U.Progress(100, "À jour (" + plan.Release.Version.Tag + ")");
-                U.Log("Le premier lancement recompile les shaders (voir les notes de version) : il peut être long.");
+                U.Progress(100, L("À jour (", "Up to date (") + plan.Release.Version.Tag + ")");
+                U.Log(L("Le premier lancement recompile les shaders (voir les notes de version) : il peut être long.", "The first launch recompiles the shaders (see the release notes): it can take a while."));
             }).ContinueWith(t => Ui(() =>
             {
                 SetBusy(false);
                 if (t.Exception != null)
                 {
                     var ex = t.Exception.GetBaseException();
-                    AddLog("ERREUR : " + ex.Message);
-                    lblStatus.Text = "Erreur : " + ex.Message.Split('\n')[0];
+                    AddLog(L("ERREUR : ", "ERROR: ") + ex.Message);
+                    lblStatus.Text = L("Erreur : ", "Error: ") + ex.Message.Split('\n')[0];
                     bar.Value = 0;
                 }
                 RefreshInstalled();
                 if (t.Exception == null && U.ReadInstalled() != null && !File.Exists(U.GameDirFile))
                 {
-                    MessageBox.Show(this, "LARP est installé. Il reste à lui indiquer le jeu : choisis game_scarlett_master.exe dans le dossier de ta copie du jeu.", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    MessageBox.Show(this, L("LARP est installé. Il reste à lui indiquer le jeu : choisis game_scarlett_master.exe dans le dossier de ta copie du jeu.", "LARP is installed. One step left: select game_scarlett_master.exe in the folder of your copy of the game."), Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
                     PickGameDir();
                 }
             }));
@@ -888,22 +910,22 @@ namespace LarpLauncher
         static string ShortDate(string iso)
         {
             DateTime d;
-            return DateTime.TryParse(iso, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal, out d) ? d.ToLocalTime().ToString("dd/MM HH:mm") : "";
+            return DateTime.TryParse(iso, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal, out d) ? d.ToLocalTime().ToString(Lang.Fr ? "dd/MM HH:mm" : "MMM d, HH:mm", Lang.Fr ? CultureInfo.GetCultureInfo("fr-FR") : CultureInfo.GetCultureInfo("en-US")) : "";
         }
 
         void Play(bool seriesS)
         {
             if (!File.Exists(U.GameDirFile) && !PickGameDir()) return;
-            if (Updater.LarpRunning()) { MessageBox.Show(this, "Le jeu tourne déjà.", Text); return; }
+            if (Updater.LarpRunning()) { MessageBox.Show(this, L("Le jeu tourne déjà.", "The game is already running."), Text); return; }
             StartCmd(seriesS ? "series-s.cmd" : "series-x.cmd");
-            AddLog("Lancement " + (seriesS ? "Series S" : "Series X"));
+            AddLog(L("Lancement ", "Starting ") + (seriesS ? "Series S" : "Series X"));
             if (S.CloseOnPlay) Close();
         }
 
         void StartCmd(string name)
         {
             string p = Path.Combine(S.InstallDir, name);
-            if (!File.Exists(p)) { AddLog("Introuvable : " + p); return; }
+            if (!File.Exists(p)) { AddLog(L("Introuvable : ", "Not found: ") + p); return; }
             Process.Start(new ProcessStartInfo("cmd.exe", "/c \"\"" + p + "\"\"") { WorkingDirectory = S.InstallDir, UseShellExecute = true });
         }
     }
@@ -912,6 +934,7 @@ namespace LarpLauncher
     static class Program
     {
         [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool AttachConsole(int pid);
+        static string L(string fr, string en) { return Lang.T(fr, en); }
 
         [STAThread]
         static int Main(string[] args)
@@ -919,6 +942,7 @@ namespace LarpLauncher
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | (SecurityProtocolType)12288; // + TLS 1.3
             string exeDir = AppDomain.CurrentDomain.BaseDirectory;
             var s = Settings.Load(Path.Combine(exeDir, "launcher.ini"));
+            Lang.Set(s.Language);
             string logPath = Path.Combine(exeDir, "launcher.log");
 
             // Headless: LarpLauncher.exe --update [--full] | --check | --restore | --clear-cache   [--install-dir DIR]
@@ -940,14 +964,14 @@ namespace LarpLauncher
                 AttachConsole(-1);
                 var u = new Updater(s);
                 u.Log = m => { Console.WriteLine(m); try { File.AppendAllText(logPath, DateTime.Now.ToString("s") + "  " + m + "\r\n"); } catch { } };
-                try { u.ClearShaderCache(); return 0; } catch (Exception ex) { u.Log("ERREUR : " + ex.Message); return 1; }
+                try { u.ClearShaderCache(); return 0; } catch (Exception ex) { u.Log(L("ERREUR : ", "ERROR: ") + ex.Message); return 1; }
             }
             if (restore)
             {
                 AttachConsole(-1);
                 var u = new Updater(s);
                 u.Log = m => { Console.WriteLine(m); try { File.AppendAllText(logPath, DateTime.Now.ToString("s") + "  " + m + "\r\n"); } catch { } };
-                try { u.Restore(); return 0; } catch (Exception ex) { u.Log("ERREUR : " + ex.Message); return 1; }
+                try { u.Restore(); return 0; } catch (Exception ex) { u.Log(L("ERREUR : ", "ERROR: ") + ex.Message); return 1; }
             }
             if (headless) return Headless(s, full, checkOnly, logPath);
 
@@ -968,19 +992,19 @@ namespace LarpLauncher
             try
             {
                 var inst = u.ReadInstalled();
-                log("Installé : " + (inst == null ? "rien" : (inst.Version != null ? inst.Version.Tag : "?") + " " + inst.Flavor) + "  dans " + s.InstallDir);
+                log(L("Installé : ", "Installed: ") + (inst == null ? L("rien", "nothing") : (inst.Version != null ? inst.Version.Tag : "?") + " " + inst.Flavor) + L("  dans ", "  in ") + s.InstallDir);
                 var plan = u.MakePlan(u.FetchReleases(), inst, full);
-                if (plan == null) { log("Aucune release pour cette carte."); return 3; }
-                log("Dernière : " + plan.Release.Version.Tag);
-                if (plan.Asset == null) { log("À jour."); return 0; }
-                log("À faire : " + plan.Asset.Name + " — " + plan.Why + (plan.Hash != null ? "  (SHA-256 attendu " + plan.Hash + ")" : ""));
+                if (plan == null) { log(L("Aucune release pour cette carte.", "No release for this graphics card.")); return 3; }
+                log(L("Dernière : ", "Latest: ") + plan.Release.Version.Tag);
+                if (plan.Asset == null) { log(L("À jour.", "Up to date.")); return 0; }
+                log(L("À faire : ", "To do: ") + plan.Asset.Name + " — " + plan.Why + (plan.Hash != null ? L("  (SHA-256 attendu ", "  (expected SHA-256 ") + plan.Hash + ")" : ""));
                 if (plan.CacheFullAt != null)
-                    log("Cache : " + plan.CacheFullAt + " le rend inutilisable -> " + (s.AutoClearCache ? "sera vidé" : "à vider (auto_clear_cache = 0)") + " (" + Updater.Gb(u.ShaderCacheSize()) + ")");
+                    log(L("Cache : ", "Cache: ") + plan.CacheFullAt + L(" le rend inutilisable -> ", " makes it unusable -> ") + (s.AutoClearCache ? L("sera vidé", "will be cleared") : L("à vider (auto_clear_cache = 0)", "clear it by hand (auto_clear_cache = 0)")) + " (" + Updater.Gb(u.ShaderCacheSize()) + ")");
                 if (checkOnly) return 10;
                 u.Apply(plan);
                 return 0;
             }
-            catch (Exception ex) { log("ERREUR : " + ex.Message); return 1; }
+            catch (Exception ex) { log(L("ERREUR : ", "ERROR: ") + ex.Message); return 1; }
         }
     }
 }
