@@ -56,6 +56,19 @@ namespace LarpLauncher
         public bool RequireHash = false;        // refuse an update whose SHA-256 is missing from the release notes
         public bool AutoClearCache = true;      // clear cache\shaders + cache\pipelines after an update the notes mark "Cache Impact: FULL"
         public string Language = "auto";        // auto | en | fr
+        public string CompileThreads = "auto";  // auto | 1..32 -> LARP_PRELOAD_THREADS
+        // Any LARP_* key written in launcher.ini, passed to the game as is (launch.ps1 itself wipes LARP_* from the shell).
+        public List<KeyValuePair<string, string>> LarpEnv = new List<KeyValuePair<string, string>>();
+
+        // What the game gets on top of launch.ps1's own switches.
+        public List<KeyValuePair<string, string>> GameEnv()
+        {
+            var env = LarpEnv.Where(kv => !string.Equals(kv.Key, "LARP_PRELOAD_THREADS", StringComparison.OrdinalIgnoreCase)).ToList();
+            int n;
+            if (int.TryParse(CompileThreads, out n) && n >= 1 && n <= 32)
+                env.Insert(0, new KeyValuePair<string, string>("LARP_PRELOAD_THREADS", n.ToString(CultureInfo.InvariantCulture)));
+            return env;
+        }
 
         public string FilePath;
 
@@ -82,6 +95,11 @@ namespace LarpLauncher
                     case "require_hash": s.RequireHash = Bool(v); break;
                     case "auto_clear_cache": s.AutoClearCache = Bool(v); break;
                     case "language": s.Language = v.ToLowerInvariant(); break;
+                    case "compile_threads": s.CompileThreads = v.ToLowerInvariant(); break;
+                    default:
+                        if (Regex.IsMatch(k, "^larp_[a-z0-9_]+$") && v.Length > 0)
+                            s.LarpEnv.Add(new KeyValuePair<string, string>(k.ToUpperInvariant(), v));
+                        break;
                 }
             }
             return s;
@@ -113,6 +131,11 @@ namespace LarpLauncher
             sb.AppendLine("auto_clear_cache = " + B(AutoClearCache));
             sb.AppendLine("; auto (follows the Windows language), en or fr.");
             sb.AppendLine("language = " + Language);
+            sb.AppendLine("; Shader/pipeline compile workers (LARP_PRELOAD_THREADS). auto = LARP's own choice, capped by RAM:");
+            sb.AppendLine(";   4 up to 16 GB, 6 up to 24 GB, 12 up to 32 GB. A number (1-32) lifts the cap; each worker adds ~0.5 GB.");
+            sb.AppendLine("compile_threads = " + CompileThreads);
+            sb.AppendLine("; Any other LARP_* switch, one per line (e.g. LARP_HDR = 1), is passed to the game.");
+            foreach (var kv in LarpEnv) sb.AppendLine(kv.Key + " = " + kv.Value);
             File.WriteAllText(FilePath, sb.ToString(), new UTF8Encoding(false));
         }
     }
@@ -276,6 +299,55 @@ namespace LarpLauncher
         }
 
         public string GameDirFile { get { return Path.Combine(S.InstallDir, "game-dir.txt"); } }
+
+        const string EnvBegin = "# >>> LarpLauncher: switches from launcher.ini, rewritten at each launch and update. Edit launcher.ini, not this.";
+        const string EnvEnd = "# <<< LarpLauncher";
+
+        // bin\launch.ps1 starts by deleting every LARP_* variable it inherits, and each LARP update replaces the file, so
+        // the launcher's switches are written as a block right after that wipe, and the block is rewritten at each
+        // launch and after each update (also covering series-x.cmd / series-s.cmd started by hand). Returns false when
+        // launch.ps1 no longer has the wipe line to anchor on.
+        public bool ApplyGameEnv()
+        {
+            string ps1 = Path.Combine(S.InstallDir, "bin", "launch.ps1");
+            if (!File.Exists(ps1)) return false;
+            byte[] raw = File.ReadAllBytes(ps1);
+            bool bom = raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF;
+            string text = new UTF8Encoding(false).GetString(raw, bom ? 3 : 0, raw.Length - (bom ? 3 : 0));
+            string nl = text.Contains("\r\n") ? "\r\n" : "\n";
+
+            var lines = text.Split(new[] { "\r\n", "\n" }, StringSplitOptions.None).ToList();
+            int b = lines.FindIndex(l => l == EnvBegin);
+            if (b >= 0)
+            {
+                int e = lines.FindIndex(b, l => l == EnvEnd);
+                lines.RemoveRange(b, (e >= 0 ? e : b) - b + 1);
+            }
+            var env = S.GameEnv();
+            int anchor = lines.FindIndex(l => Regex.IsMatch(l, @"Get-ChildItem\s+env:LARP_\*.*Remove-Item", RegexOptions.IgnoreCase));
+            if (anchor < 0)
+            {
+                if (env.Count > 0) Log(L("Attention : bin\\launch.ps1 a changé de forme, les réglages LARP_* du launcher ne sont pas appliqués.",
+                                         "Warning: bin\\launch.ps1 changed shape, the launcher's LARP_* switches are not applied."));
+                return false;
+            }
+            if (env.Count > 0)
+            {
+                var block = new List<string> { EnvBegin };
+                foreach (var kv in env) block.Add("$env:" + kv.Key + " = '" + kv.Value.Replace("'", "''") + "'");
+                block.Add(EnvEnd);
+                lines.InsertRange(anchor + 1, block);
+            }
+            string result = string.Join(nl, lines);
+            if (result != text)
+            {
+                var bytes = new List<byte>();
+                if (bom) bytes.AddRange(new byte[] { 0xEF, 0xBB, 0xBF });
+                bytes.AddRange(new UTF8Encoding(false).GetBytes(result));
+                File.WriteAllBytes(ps1, bytes.ToArray());
+            }
+            return true;
+        }
 
         // Same file configure.ps1 writes (Set-Content -Encoding utf8: UTF-8 with BOM, one line).
         public void WriteGameDir(string dir)
@@ -458,6 +530,7 @@ namespace LarpLauncher
             try { Directory.Delete(staging, true); File.Delete(zip); } catch { }
             bool backedUp = Directory.EnumerateFileSystemEntries(backup).Any();
             if (!backedUp) Directory.Delete(backup, true);
+            try { ApplyGameEnv(); } catch (Exception ex) { Log("launch.ps1: " + ex.Message); }
             Log(L("Installé : ", "Installed: ") + plan.Release.Version.Tag + " (" + files.Count + L(" fichiers).", " files).")
                 + (backedUp ? L(" Sauvegarde de l'ancienne version dans ", " Backup of the previous version in ") + backup : ""));
         }
@@ -637,6 +710,23 @@ namespace LarpLauncher
         ProgressBar bar;
         Button btnX, btnS, btnCheck, btnFull, btnConfigure, btnFolder, btnRestore, btnNotes, btnCache;
         CheckBox chkAuto, chkClose, chkCache;
+        ComboBox cmbThreads;
+
+        // LARP's default (docs/environment-variables.md, LARP_PRELOAD_THREADS): 75% of logical processors (2-24),
+        // capped by installed memory: 4 up to 16 GB, 6 up to 24 GB, 12 up to 32 GB, 16 up to 64 GB, 24 above.
+        static int AutoThreads()
+        {
+            int cpu = Math.Max(2, Math.Min(24, Environment.ProcessorCount * 3 / 4));
+            double gb = 16;
+            try
+            {
+                using (var q = new System.Management.ManagementObjectSearcher("SELECT TotalPhysicalMemory FROM Win32_ComputerSystem"))
+                    foreach (System.Management.ManagementObject o in q.Get()) gb = Convert.ToDouble(o["TotalPhysicalMemory"]) / (1L << 30);
+            }
+            catch { }
+            int cap = gb <= 16.5 ? 4 : gb <= 24.5 ? 6 : gb <= 32.5 ? 12 : gb <= 64.5 ? 16 : 24;
+            return Math.Min(cpu, cap);
+        }
         TextBox txtLog;
         Release lastLatest;
         bool busy;
@@ -654,7 +744,7 @@ namespace LarpLauncher
             U.Progress = (p, t) => Ui(() => SetProgress(p, t));
 
             Text = "LARP Launcher";
-            ClientSize = new Size(560, 480);
+            ClientSize = new Size(560, 504);
             FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Bg; ForeColor = Fg; Font = new Font("Segoe UI", 9.5f);
@@ -708,9 +798,32 @@ namespace LarpLauncher
             tip.SetToolTip(chkCache, L("Après une mise à jour que les notes de version marquent « Shader Cache Impact: FULL »,\nsupprime cache\\shaders et cache\\pipelines, qui ne servent plus (plusieurs Go).\ncache\\dstorage et cache\\images sont gardés.", "After an update that the release notes mark \"Shader Cache Impact: FULL\",\ndeletes cache\\shaders and cache\\pipelines, which can no longer be used (several GB).\ncache\\dstorage and cache\\images are kept."));
             tip.SetToolTip(btnCache, L("Supprime cache\\shaders et cache\\pipelines. Le prochain lancement recompile les shaders.\nTes sauvegardes (data\\) et cache\\dstorage ne sont pas touchés.", "Deletes cache\\shaders and cache\\pipelines. The next launch recompiles the shaders.\nYour saves (data\\) and cache\\dstorage are not touched."));
 
+            var lblThreads = new Label { Text = L("Compilation des shaders :", "Shader compiling:"), AutoSize = true, Location = new Point(18, 297), ForeColor = Dim };
+            Controls.Add(lblThreads);
+            cmbThreads = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(lblThreads.Right + 8, 293), Width = 110, FlatStyle = FlatStyle.Flat, BackColor = Panel2, ForeColor = Fg };
+            cmbThreads.Items.Add("Auto (" + AutoThreads() + ")");
+            foreach (var n in new[] { 2, 4, 6, 8, 10, 12, 16 }) cmbThreads.Items.Add(n.ToString(CultureInfo.InvariantCulture));
+            int cur;
+            int idx = int.TryParse(S.CompileThreads, out cur) ? cmbThreads.Items.IndexOf(cur.ToString(CultureInfo.InvariantCulture)) : 0;
+            if (idx < 0) { cmbThreads.Items.Add(cur.ToString(CultureInfo.InvariantCulture)); idx = cmbThreads.Items.Count - 1; }
+            cmbThreads.SelectedIndex = idx;
+            cmbThreads.SelectedIndexChanged += (o, e) =>
+            {
+                S.CompileThreads = cmbThreads.SelectedIndex == 0 ? "auto" : (string)cmbThreads.SelectedItem;
+                S.Save();
+                try { U.ApplyGameEnv(); } catch (Exception ex) { AddLog("launch.ps1: " + ex.Message); }
+                AddLog(L("Threads de compilation : ", "Compile threads: ") + (S.CompileThreads == "auto" ? AutoThreads() + " (auto)" : S.CompileThreads)
+                       + L(" — pris en compte au prochain lancement du jeu.", " — used from the next game launch."));
+            };
+            Controls.Add(cmbThreads);
+            var lblRam = new Label { Text = L("threads  ·  ≈ +0,5 Go de RAM chacun", "threads  ·  ≈ +0.5 GB RAM each"), AutoSize = true, Location = new Point(cmbThreads.Right + 10, 297), ForeColor = Dim };
+            Controls.Add(lblRam);
+            tip.SetToolTip(cmbThreads, L("Nombre de shaders compilés en même temps (LARP_PRELOAD_THREADS).\nAuto : choix de LARP, limité par la RAM (4 jusqu'à 16 Go, 6 jusqu'à 24 Go, 12 jusqu'à 32 Go).\nPlus de threads = compilation plus rapide, mais chaque thread prend ~0,5 Go de RAM en plus.",
+                                         "How many shaders compile at once (LARP_PRELOAD_THREADS).\nAuto: LARP's choice, capped by RAM (4 up to 16 GB, 6 up to 24 GB, 12 up to 32 GB).\nMore threads = faster compiling, but each thread takes ~0.5 GB more RAM."));
+
             txtLog = new TextBox
             {
-                Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Location = new Point(18, 292), Size = new Size(524, 170),
+                Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Location = new Point(18, 326), Size = new Size(524, 160),
                 BackColor = Panel2, ForeColor = Fg, BorderStyle = BorderStyle.None, Font = new Font("Consolas", 9f)
             };
             Controls.Add(txtLog);
@@ -917,6 +1030,7 @@ namespace LarpLauncher
         {
             if (!File.Exists(U.GameDirFile) && !PickGameDir()) return;
             if (Updater.LarpRunning()) { MessageBox.Show(this, L("Le jeu tourne déjà.", "The game is already running."), Text); return; }
+            try { U.ApplyGameEnv(); } catch (Exception ex) { AddLog("launch.ps1: " + ex.Message); }
             StartCmd(seriesS ? "series-s.cmd" : "series-x.cmd");
             AddLog(L("Lancement ", "Starting ") + (seriesS ? "Series S" : "Series X"));
             if (S.CloseOnPlay) Close();
@@ -946,7 +1060,7 @@ namespace LarpLauncher
             string logPath = Path.Combine(exeDir, "launcher.log");
 
             // Headless: LarpLauncher.exe --update [--full] | --check | --restore | --clear-cache   [--install-dir DIR]
-            bool headless = false, full = false, checkOnly = false, restore = false, clearCache = false;
+            bool headless = false, full = false, checkOnly = false, restore = false, clearCache = false, applyEnv = false;
             for (int i = 0; i < args.Length; i++)
             {
                 switch (args[i].ToLowerInvariant())
@@ -956,8 +1070,18 @@ namespace LarpLauncher
                     case "--full": full = true; break;
                     case "--restore": restore = true; headless = true; break;
                     case "--clear-cache": clearCache = true; break;
+                    case "--apply-env": applyEnv = true; break;
                     case "--install-dir": if (i + 1 < args.Length) s.InstallDir = args[++i]; break;
                 }
+            }
+            if (applyEnv)
+            {
+                AttachConsole(-1);
+                var u = new Updater(s);
+                u.Log = m => { Console.WriteLine(m); try { File.AppendAllText(logPath, DateTime.Now.ToString("s") + "  " + m + "\r\n"); } catch { } };
+                bool ok = u.ApplyGameEnv();
+                u.Log("launch.ps1: " + (ok ? string.Join(", ", s.GameEnv().Select(kv => kv.Key + "=" + kv.Value).ToArray()) : "?"));
+                return ok ? 0 : 1;
             }
             if (clearCache)
             {

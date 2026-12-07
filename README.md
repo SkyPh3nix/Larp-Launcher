@@ -32,6 +32,14 @@ After an update, if **any** release between your old version and the new one say
 
 `cache\dstorage` (decompressed game data) and `cache\images` (translated game modules) do not depend on the LARP version and are never cleared. The **Clear shader cache** button does the same cleanup by hand.
 
+### Faster shader compiling
+
+LARP compiles shaders with a number of workers it picks from your RAM: **4 up to 16 GB**, 6 up to 24 GB, 12 up to 32 GB. On a 16 GB PC with a 12-thread CPU, only 4 workers run, so about a third of the CPU does the first compile. A Windows Defender exclusion does not change that.
+
+The **Shader compiling** drop-down (`compile_threads` in `launcher.ini`) sets `LARP_PRELOAD_THREADS` to lift this cap. Each worker adds about 0.5 GB of RAM while compiling, so raise it only if you have free memory.
+
+`bin\launch.ps1` deletes every `LARP_*` variable it inherits, and each update replaces it. So the launcher writes its switches as a marked block right after that line, and rewrites the block at each launch and after each update. Any other `LARP_*` key in `launcher.ini` (for example `LARP_HDR = 1`) is passed to the game the same way. Starting `series-x.cmd` by hand keeps them too.
+
 ### No LARP yet?
 
 The launcher installs it from scratch:
@@ -78,6 +86,8 @@ The launcher creates `launcher.ini` next to the exe the first time it runs.
 | `require_hash` | `0` | `1` to refuse a zip whose SHA-256 is missing from the release notes |
 | `auto_clear_cache` | `1` | after an update marked "Shader Cache Impact: FULL", delete the old shader cache |
 | `language` | `auto` | `auto` (follows Windows), `en` or `fr` |
+| `compile_threads` | `auto` | shader compile workers (`LARP_PRELOAD_THREADS`): `auto` = LARP's RAM-capped choice, or `1`-`32` |
+| `LARP_*` | (none) | any other LARP switch, passed to the game (e.g. `LARP_HDR = 1`) |
 
 ## Command line
 
@@ -86,6 +96,7 @@ LarpLauncher.exe --check            print installed / latest version (exit code 
 LarpLauncher.exe --update [--full]  install the latest release without the window
 LarpLauncher.exe --restore          restore the backup of the last update
 LarpLauncher.exe --clear-cache      delete cache\shaders and cache\pipelines
+LarpLauncher.exe --apply-env        write the launcher.ini switches into bin\launch.ps1
                  --install-dir DIR  use another install folder for this run
 ```
 
