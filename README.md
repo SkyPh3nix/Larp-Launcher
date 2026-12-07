@@ -1,0 +1,115 @@
+# LARP Launcher
+
+A small Windows launcher with auto-update for [LARP](https://git.gtahub.st/github/gamingwithhomie--larp) (Community Enhanced Fork). LARP ships new releases several times a day. This launcher keeps your install up to date and starts the game in one click. It never touches your saves, your shader cache or your settings.
+
+![single window: version, Play Series X / Series S, update log](docs/screenshot.png)
+
+## Why
+
+Updating LARP means "extract the zip over your existing folder". But every release zip has a top `Larp/` folder, with `INSTALL-UPDATE.txt` next to it. If you extract it *into* your `Larp` folder, you get `Larp\Larp\...`. Nothing is replaced, and you keep playing the old version without knowing it. The launcher finds the folder inside the zip that holds `bin\larp.exe` and maps it onto your install, whatever the zip layout is.
+
+## What it does
+
+When it opens (it can be turned off), the launcher:
+
+1. reads the installed version from `BUILD.txt` (NVIDIA or AMD build);
+2. asks the releases API of the mirror for the latest release;
+3. downloads **`-UPDATE.zip`** (~17 MB) when you are on the release just before it, and **`-FULL.zip`** (~130 MB) when you skipped versions, as the release notes recommend;
+4. checks the download size and the **SHA-256** published in the release notes, and stops if they do not match;
+5. extracts to a staging folder, backs up every file it is about to replace, then copies everything over: `larp.exe`, `shader-replace`, scripts, and with FULL also DLSS/FSR/D3D12. You don't need to know what changed between versions.
+
+**Never touched:** `data\` (saves), `cache\` (compiled shaders), `logs\`, `options.ini`, `controls.ini`, `game-dir.txt`.
+
+`bin\shader-replace\` is the one folder it replaces as a whole, because every zip ships it complete. Shader overrides from an older version cannot stay behind.
+
+If a copy fails halfway, the launcher puts the previous files back. **Revert** restores the version you had before the last update.
+
+### Shader cache cleanup
+
+LARP keeps its shader cache in `cache\`. Two of its four folders depend on the LARP version: `shaders` (shader translations) and `pipelines` (compiled D3D12 pipelines), together several GB. Each release note states how an update affects them: **Shader Cache Impact: FULL / PARTIAL / NONE**.
+
+After an update, if **any** release between your old version and the new one says **FULL**, the old cache can no longer be used. The launcher then deletes `cache\shaders` and `cache\pipelines` (turn this off with `auto_clear_cache = 0`). With PARTIAL or NONE, the cache is kept, because LARP reuses most of it.
+
+`cache\dstorage` (decompressed game data) and `cache\images` (translated game modules) do not depend on the LARP version and are never cleared. The **Clear shader cache** button does the same cleanup by hand.
+
+### No LARP yet?
+
+The launcher installs it from scratch:
+
+- it picks the NVIDIA or AMD build from your graphics card;
+- you choose the install folder, or point it at an existing install;
+- you pick `game_scarlett_master.exe` in a file dialog (this writes `game-dir.txt`, like `configure.cmd`).
+
+You still need your own copy of the game. Neither LARP nor this launcher contains game files.
+
+## Install
+
+1. Download `LarpLauncher.exe` from the [Releases](../../releases) page.
+2. Put it in a folder of its own, for example `%LOCALAPPDATA%\CNF-Larp\LarpLauncher\`. Not inside the `Larp` folder.
+3. Run it. It needs no install and no .NET download: it uses the .NET Framework 4.8 that comes with Windows 10/11.
+
+## Buttons
+
+| Button | What it does |
+| --- | --- |
+| Play · Series X / Series S | runs `series-x.cmd` / `series-s.cmd` from your install |
+| Check for updates | checks for a new release and installs it |
+| Reinstall (FULL) | downloads the full zip again and installs it over your files (your settings and saves are kept) |
+| Revert | restores the files from before the last update |
+| Notes | opens the release notes of the latest version |
+| Game folder… | picks `game_scarlett_master.exe` |
+| Open LARP folder | opens the install folder in Explorer |
+| Clear shader cache | deletes `cache\shaders` and `cache\pipelines` after asking (the next launch recompiles them) |
+
+> The interface is in French for now.
+
+## Settings: `launcher.ini`
+
+The launcher creates `launcher.ini` next to the exe the first time it runs.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `install_dir` | `%LOCALAPPDATA%\CNF-Larp\Larp` | the LARP folder (the one holding `bin\larp.exe`) |
+| `api_url` | GTA HUB mirror releases API | any Forgejo/Gitea `/api/v1/repos/<owner>/<repo>/releases` URL |
+| `flavor` | `auto` | `auto` (read from `BUILD.txt` or the graphics card), `nvidia` or `amd` |
+| `include_prerelease` | `0` | `1` to also take pre-releases (the `-amd` test builds) |
+| `auto_update` | `1` | check and install updates when the launcher opens |
+| `close_on_play` | `1` | close the launcher once the game starts |
+| `require_hash` | `0` | `1` to refuse a zip whose SHA-256 is missing from the release notes |
+| `auto_clear_cache` | `1` | after an update marked "Shader Cache Impact: FULL", delete the old shader cache |
+
+## Command line
+
+```
+LarpLauncher.exe --check            print installed / latest version (exit code 10 = update available)
+LarpLauncher.exe --update [--full]  install the latest release without the window
+LarpLauncher.exe --restore          restore the backup of the last update
+LarpLauncher.exe --clear-cache      delete cache\shaders and cache\pipelines
+                 --install-dir DIR  use another install folder for this run
+```
+
+Each run is also logged to `launcher.log`, next to the exe.
+
+## Files it creates
+
+Next to the install folder, in `CNF-Larp\.larp-launcher\`:
+
+- `backup\`: the files replaced by the last update (used by **Revert**);
+- `installed.txt`: the last version installed, its zip and SHA-256;
+- `staging\` and the downloaded zip: only during an update.
+
+**Revert** restores the program files only. If the update cleared the shader cache, the old version recompiles it.
+
+## Build from source
+
+A single C# file, built with the compiler that ships with Windows. No Visual Studio or SDK is needed.
+
+```
+build.cmd
+```
+
+This produces `LarpLauncher.exe` (C# 5, .NET Framework 4.x, WinForms).
+
+## Disclaimer
+
+This is an unofficial community tool. It is not affiliated with the LARP developers. It only downloads the official LARP release zips from the mirror and checks them against the SHA-256 listed in the release notes. It does not download, ship or modify any game files.
