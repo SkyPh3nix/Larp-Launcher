@@ -751,7 +751,18 @@ namespace LarpLauncher
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
             var title = new Label { Text = "LARP", Font = new Font("Segoe UI Semibold", 22f), ForeColor = Accent, AutoSize = true, Location = new Point(18, 10) };
-            var sub = new Label { Text = "Community Enhanced Fork", ForeColor = Dim, AutoSize = true, Location = new Point(22, 52) };
+            // Credit the source: LARP is gamingwithhomie's Community Enhanced Fork; the zips come from GTA HUB's mirror of it.
+            var sub = new LinkLabel
+            {
+                Text = L("Fork communautaire par gamingwithhomie", "Community fork by gamingwithhomie"), AutoSize = true, Location = new Point(22, 52),
+                ForeColor = Dim, BackColor = Bg, LinkColor = Fg, ActiveLinkColor = Accent, VisitedLinkColor = Fg, LinkBehavior = LinkBehavior.HoverUnderline
+            };
+            sub.Links.Clear();
+            sub.Links.Add(sub.Text.IndexOf("gamingwithhomie", StringComparison.Ordinal), "gamingwithhomie".Length, "https://github.com/gamingwithhomie/larp");
+            sub.LinkClicked += (o, e) => { try { Process.Start((string)e.Link.LinkData); } catch { } };
+            var subTip = new ToolTip();
+            subTip.SetToolTip(sub, L("LARP est le fork communautaire de gamingwithhomie (github.com/gamingwithhomie/larp).\nLes releases sont téléchargées depuis son miroir en lecture seule sur GTA HUB :\ngit.gtahub.st/github/gamingwithhomie--larp",
+                                     "LARP is gamingwithhomie's Community Enhanced Fork (github.com/gamingwithhomie/larp).\nReleases are downloaded from its read-only mirror on GTA HUB:\ngit.gtahub.st/github/gamingwithhomie--larp"));
             lblInstalled = new Label { AutoSize = true, Location = new Point(300, 18) };
             lblLatest = new Label { AutoSize = true, Location = new Point(300, 40), ForeColor = Dim };
             Controls.AddRange(new Control[] { title, sub, lblInstalled, lblLatest });

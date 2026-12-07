@@ -1,6 +1,6 @@
 # LARP Launcher
 
-A small Windows launcher with auto-update for [LARP](https://git.gtahub.st/github/gamingwithhomie--larp) (Community Enhanced Fork). LARP ships new releases several times a day. This launcher keeps your install up to date and starts the game in one click. It never touches your saves or your settings, and clears the shader cache only when a release makes it unusable. The interface is in English or French and follows your Windows language.
+A small Windows launcher with auto-update for **[LARP](https://github.com/gamingwithhomie/larp), the Community Enhanced Fork by gamingwithhomie**. Releases are downloaded from its [read-only mirror on GTA HUB](https://git.gtahub.st/github/gamingwithhomie--larp) (see [Source & credits](#source--credits)). LARP ships new releases several times a day. This launcher keeps your install up to date and starts the game in one click. It never touches your saves or your settings, and clears the shader cache only when a release makes it unusable. The interface is in English or French and follows your Windows language.
 
 ![single window: version, Play Series X / Series S, update log](docs/screenshot.png)
 
@@ -122,9 +122,18 @@ build.cmd
 
 This produces `LarpLauncher.exe` (C# 5, .NET Framework 4.x, WinForms).
 
+## Source & credits
+
+All the work on LARP itself belongs to its authors. This launcher only installs and updates it.
+
+- **LARP (Community Enhanced Fork)** by **gamingwithhomie**: https://github.com/gamingwithhomie/larp. It is a modified version of [VIctory](https://github.com/Marvisak/VIctory) by Marvisak, licensed GPL-3.0-or-later. This launcher targets this fork because it was the first one with working keyboard and mouse controls.
+- **Where the launcher downloads from:** the read-only GTA HUB mirror of that repository, https://git.gtahub.st/github/gamingwithhomie--larp, through its releases API (`api_url` in `launcher.ini`). The mirror syncs from GitHub every few minutes.
+- **What it downloads:** only the official release zips (`-UPDATE.zip` / `-FULL.zip`), checked against the SHA-256 published in each release's notes.
+- Report LARP bugs and support the developers on the LARP project, not here. This repository is only for the launcher.
+
 ## Disclaimer
 
-This is an unofficial community tool. It is not affiliated with the LARP developers. It only downloads the official LARP release zips from the mirror and checks them against the SHA-256 listed in the release notes. It does not download, ship or modify any game files.
+This is an unofficial community tool. It is not affiliated with the LARP developers. It only downloads the official LARP release zips from the GTA HUB mirror of gamingwithhomie/larp and checks them against the SHA-256 listed in the release notes. It does not download, ship or modify any game files.
 
 ## License
 
