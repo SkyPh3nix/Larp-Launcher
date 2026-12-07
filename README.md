@@ -1,6 +1,6 @@
 # LARP Launcher
 
-A small Windows launcher with auto-update for **[LARP](https://github.com/gamingwithhomie/larp), the Community Enhanced Fork by gamingwithhomie**. Releases are downloaded from its [read-only mirror on GTA HUB](https://git.gtahub.st/github/gamingwithhomie--larp) (see [Source & credits](#source--credits)). LARP ships new releases several times a day. This launcher keeps your install up to date and starts the game in one click. It never touches your saves or your settings, and clears the shader cache only when a release makes it unusable. The interface is in English or French and follows your Windows language.
+A small Windows launcher with auto-update for **[LARP](https://github.com/gamingwithhomie/larp), the Community Enhanced Fork by gamingwithhomie**. Releases are downloaded from GitHub, with its [read-only mirror on GTA HUB](https://git.gtahub.st/github/gamingwithhomie--larp) as a fallback (see [Source & credits](#source--credits)). LARP ships new releases several times a day. This launcher keeps your install up to date and starts the game in one click. It never touches your saves or your settings, and clears the shader cache only when a release makes it unusable. The interface is in English or French and follows your Windows language.
 
 ![single window: version, Play Series X / Series S, update log](docs/screenshot.png)
 
@@ -13,7 +13,7 @@ Updating LARP means "extract the zip over your existing folder". But every relea
 When it opens (it can be turned off), the launcher:
 
 1. reads the installed version from `BUILD.txt` (NVIDIA or AMD build);
-2. asks the releases API of the mirror for the latest release;
+2. asks GitHub for the latest LARP release, and the GTA HUB mirror if GitHub does not answer;
 3. downloads **`-UPDATE.zip`** (~17 MB) when you are on the release just before it, and **`-FULL.zip`** (~130 MB) when you skipped versions, as the release notes recommend;
 4. checks the download size and the **SHA-256** published in the release notes, and stops if they do not match;
 5. extracts to a staging folder, backs up every file it is about to replace, then copies everything over: `larp.exe`, `shader-replace`, scripts, and with FULL also DLSS/FSR/D3D12. You don't need to know what changed between versions.
@@ -78,7 +78,8 @@ The launcher creates `launcher.ini` next to the exe the first time it runs.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `install_dir` | `%LOCALAPPDATA%\CNF-Larp\Larp` | the LARP folder (the one holding `bin\larp.exe`) |
-| `api_url` | GTA HUB mirror releases API | any Forgejo/Gitea `/api/v1/repos/<owner>/<repo>/releases` URL |
+| `api_url` | LARP's GitHub releases API (`larpcity/larp`) | the releases API to read first: GitHub, or any Forgejo/Gitea `/api/v1/repos/<owner>/<repo>/releases` URL |
+| `fallback_api_url` | GTA HUB mirror releases API | used when `api_url` fails or lists no release; empty = no fallback |
 | `flavor` | `auto` | `auto` (read from `BUILD.txt` or the graphics card), `nvidia` or `amd` |
 | `include_prerelease` | `0` | `1` to also take pre-releases (the `-amd` test builds) |
 | `auto_update` | `1` | check and install updates when the launcher opens |
@@ -127,13 +128,13 @@ This produces `LarpLauncher.exe` (C# 5, .NET Framework 4.x, WinForms).
 All the work on LARP itself belongs to its authors. This launcher only installs and updates it.
 
 - **LARP (Community Enhanced Fork)** by **gamingwithhomie**: https://github.com/gamingwithhomie/larp. It is a modified version of [VIctory](https://github.com/Marvisak/VIctory) by Marvisak, licensed GPL-3.0-or-later. This launcher targets this fork because it was the first one with working keyboard and mouse controls.
-- **Where the launcher downloads from:** the read-only GTA HUB mirror of that repository, https://git.gtahub.st/github/gamingwithhomie--larp, through its releases API (`api_url` in `launcher.ini`). The mirror syncs from GitHub every few minutes.
+- **Where the launcher downloads from:** LARP's own GitHub releases first (`github.com/gamingwithhomie/larp` now redirects to https://github.com/larpcity/larp). If GitHub does not answer (repository taken down, outage, or GitHub's limit of 60 requests an hour without an account), the launcher falls back on the read-only GTA HUB mirror, https://git.gtahub.st/github/gamingwithhomie--larp. The mirror copies new releases some time after they appear on GitHub. The window shows which source it used. Set the sources with `api_url` and `fallback_api_url` in `launcher.ini`.
 - **What it downloads:** only the official release zips (`-UPDATE.zip` / `-FULL.zip`), checked against the SHA-256 published in each release's notes.
 - Report LARP bugs and support the developers on the LARP project, not here. This repository is only for the launcher.
 
 ## Disclaimer
 
-This is an unofficial community tool. It is not affiliated with the LARP developers. It only downloads the official LARP release zips from the GTA HUB mirror of gamingwithhomie/larp and checks them against the SHA-256 listed in the release notes. It does not download, ship or modify any game files.
+This is an unofficial community tool. It is not affiliated with the LARP developers. It only downloads the official LARP release zips, from GitHub or the GTA HUB mirror, and checks them against the SHA-256 listed in the release notes. It does not download, ship or modify any game files.
 
 ## License
 
