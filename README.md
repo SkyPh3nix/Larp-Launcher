@@ -113,3 +113,7 @@ This produces `LarpLauncher.exe` (C# 5, .NET Framework 4.x, WinForms).
 ## Disclaimer
 
 This is an unofficial community tool. It is not affiliated with the LARP developers. It only downloads the official LARP release zips from the mirror and checks them against the SHA-256 listed in the release notes. It does not download, ship or modify any game files.
+
+## License
+
+MIT. See [LICENSE](LICENSE). LARP itself is GPL-3.0-or-later and is not included here.
