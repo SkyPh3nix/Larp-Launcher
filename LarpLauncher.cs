@@ -59,7 +59,8 @@ namespace LarpLauncher
         public bool AutoUpdate = true;
         public bool CloseOnPlay = true;
         public bool RequireHash = false;        // refuse an update whose SHA-256 is missing from the release notes
-        public bool AutoClearCache = true;      // clear cache\shaders + cache\pipelines after an update the notes mark "Cache Impact: FULL"
+        public bool AutoClearCache = true;      // clear cache\shaders + cache\pipelines after an update the notes mark "Cache Impact: FULL",
+                                                // and the pipeline folders of drivers no longer installed
         public string Language = "auto";        // auto | en | fr
         public string CompileThreads = "auto";  // auto | 1..32 -> LARP_PRELOAD_THREADS
         // Any LARP_* key written in launcher.ini, passed to the game as is (launch.ps1 itself wipes LARP_* from the shell).
@@ -145,6 +146,7 @@ namespace LarpLauncher
             sb.AppendLine("require_hash = " + B(RequireHash));
             sb.AppendLine("; 1 = after an update whose release notes say \"Shader Cache Impact: FULL\", delete cache\\shaders and");
             sb.AppendLine(";     cache\\pipelines (no longer usable, several GB). cache\\dstorage and cache\\images are kept.");
+            sb.AppendLine(";     Also deletes the pipelines compiled for a graphics driver that is no longer installed.");
             sb.AppendLine("auto_clear_cache = " + B(AutoClearCache));
             sb.AppendLine("; auto (follows the Windows language), en or fr.");
             sb.AppendLine("language = " + Language);
@@ -676,6 +678,81 @@ namespace LarpLauncher
             Log(L("Cache de shaders vidé : ", "Shader cache cleared: ") + Gb(size) + L(" libérés (cache\\shaders et cache\\pipelines). Le prochain lancement recompile.", " freed (cache\\shaders and cache\\pipelines). The next launch recompiles."));
         }
 
+        // LARP names each folder of D3D12 pipeline blobs after the graphics driver that compiled them:
+        // cache\pipelines\blobs-windows-v1-<hash>-<driver version, 4 hex digits per part>-<mode>, e.g. driver
+        // 32.0.16.2147 -> ...-0020000000100863-plain. A driver update makes LARP start a new folder and recompile every
+        // pipeline; the old folder (GBs) is never read again.
+        static readonly Regex BlobDir = new Regex(@"^blobs-.+-([0-9a-f]{16})-[a-z0-9]+$", RegexOptions.IgnoreCase);
+
+        static string DriverKey(string version)
+        {
+            var parts = (version ?? "").Trim().Split('.');
+            if (parts.Length != 4) return null;
+            var sb = new StringBuilder();
+            foreach (var p in parts)
+            {
+                ushort n;
+                if (!ushort.TryParse(p, NumberStyles.None, CultureInfo.InvariantCulture, out n)) return null;
+                sb.Append(n.ToString("x4"));
+            }
+            return sb.ToString();
+        }
+
+        static string KeyVersion(string key)
+        {
+            return string.Join(".", Enumerable.Range(0, 4).Select(i => Convert.ToInt32(key.Substring(i * 4, 4), 16).ToString(CultureInfo.InvariantCulture)).ToArray());
+        }
+
+        static HashSet<string> DriverKeys()
+        {
+            var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                using (var q = new System.Management.ManagementObjectSearcher("SELECT DriverVersion FROM Win32_VideoController"))
+                    foreach (System.Management.ManagementObject o in q.Get())
+                    {
+                        string k = DriverKey(Convert.ToString(o["DriverVersion"]));
+                        if (k != null) keys.Add(k);
+                    }
+            }
+            catch { }
+            return keys;
+        }
+
+        // Deletes the pipeline folders of drivers that are no longer installed. Only once a folder for an installed
+        // driver exists: that proves the naming above still holds, so the cache in use can never be taken for an old
+        // one. Right after a driver update, the old folder therefore stays until the game has run once on the new one.
+        public void CleanStalePipelines()
+        {
+            string dir = Path.Combine(S.InstallDir, "cache", "pipelines");
+            if (!Directory.Exists(dir) || LarpRunning()) return;
+            var keys = DriverKeys();
+            if (keys.Count == 0) return;
+            var blobs = new DirectoryInfo(dir).GetDirectories("blobs-*").Select(d => new { Dir = d, M = BlobDir.Match(d.Name) }).Where(x => x.M.Success).ToList();
+            if (blobs.Count == 0) return;
+            var current = blobs.Where(x => keys.Contains(x.M.Groups[1].Value)).ToList();
+            var stale = blobs.Where(x => !keys.Contains(x.M.Groups[1].Value)).ToList();
+            if (current.Count == 0)
+            {
+                Log(L("Le pilote graphique a changé (", "The graphics driver changed (") + string.Join(", ", stale.Select(x => KeyVersion(x.M.Groups[1].Value)).Distinct().ToArray())
+                    + " -> " + string.Join(", ", keys.Select(KeyVersion).ToArray()) + L(") : le prochain lancement recompile toutes les pipelines (long). L'ancien cache sera supprimé ensuite.",
+                    "): the next launch recompiles every pipeline (slow). The old cache is deleted afterwards."));
+                return;
+            }
+            if (stale.Count == 0) return;
+            long size = 0;
+            foreach (var x in stale)
+                try { foreach (var f in x.Dir.EnumerateFiles("*", SearchOption.AllDirectories)) size += f.Length; } catch { }
+            string trash = Path.Combine(Work, "trash-" + DateTime.Now.Ticks);
+            Directory.CreateDirectory(trash);
+            foreach (var x in stale) Directory.Move(x.Dir.FullName, Path.Combine(trash, x.Dir.Name));
+            Progress(-1, L("Suppression du cache de l'ancien pilote (", "Deleting the old driver's cache (") + Gb(size) + ")…");
+            PurgeTrash();
+            Log(L("Cache de pipelines d'un ancien pilote graphique supprimé (", "Pipeline cache of an old graphics driver deleted (")
+                + string.Join(", ", stale.Select(x => KeyVersion(x.M.Groups[1].Value)).Distinct().ToArray()) + ", " + Gb(size)
+                + L(") : ce pilote n'est plus installé, LARP ne s'en servait plus.", "): that driver is no longer installed, LARP could not use it anymore."));
+        }
+
         public void PurgeTrash()
         {
             if (!Directory.Exists(Work)) return;
@@ -893,7 +970,7 @@ namespace LarpLauncher
             chkClose.CheckedChanged += (o, e) => { S.CloseOnPlay = chkClose.Checked; S.Save(); };
             chkCache.CheckedChanged += (o, e) => { S.AutoClearCache = chkCache.Checked; S.Save(); };
             var tip = new ToolTip();
-            tip.SetToolTip(chkCache, L("Après une mise à jour que les notes de version marquent « Shader Cache Impact: FULL »,\nsupprime cache\\shaders et cache\\pipelines, qui ne servent plus (plusieurs Go).\ncache\\dstorage et cache\\images sont gardés.", "After an update that the release notes mark \"Shader Cache Impact: FULL\",\ndeletes cache\\shaders and cache\\pipelines, which can no longer be used (several GB).\ncache\\dstorage and cache\\images are kept."));
+            tip.SetToolTip(chkCache, L("Après une mise à jour que les notes de version marquent « Shader Cache Impact: FULL »,\nsupprime cache\\shaders et cache\\pipelines, qui ne servent plus (plusieurs Go).\nSupprime aussi les pipelines compilées pour un pilote graphique qui n'est plus installé.\ncache\\dstorage et cache\\images sont gardés.", "After an update that the release notes mark \"Shader Cache Impact: FULL\",\ndeletes cache\\shaders and cache\\pipelines, which can no longer be used (several GB).\nAlso deletes the pipelines compiled for a graphics driver that is no longer installed.\ncache\\dstorage and cache\\images are kept."));
             tip.SetToolTip(btnCache, L("Supprime cache\\shaders et cache\\pipelines. Le prochain lancement recompile les shaders.\nTes sauvegardes (data\\) et cache\\dstorage ne sont pas touchés.", "Deletes cache\\shaders and cache\\pipelines. The next launch recompiles the shaders.\nYour saves (data\\) and cache\\dstorage are not touched."));
 
             var lblThreads = new Label { Text = L("Compilation des shaders :", "Shader compiling:"), AutoSize = true, Location = new Point(18, 297), ForeColor = Dim };
@@ -1083,6 +1160,7 @@ namespace LarpLauncher
             lblStatus.Text = L("Recherche de mises à jour…", "Checking for updates…"); bar.Style = ProgressBarStyle.Marquee;
             Task.Run(() =>
             {
+                if (S.AutoClearCache) try { U.CleanStalePipelines(); } catch (Exception ex) { U.Log(L("Cache de l'ancien pilote : ", "Old driver's cache: ") + ex.Message); }
                 var inst = U.ReadInstalled();
                 var rels = U.FetchReleases();
                 var plan = U.MakePlan(rels, inst, forceFull);
@@ -1215,6 +1293,7 @@ namespace LarpLauncher
             {
                 var inst = u.ReadInstalled();
                 log(L("Installé : ", "Installed: ") + (inst == null ? L("rien", "nothing") : (inst.Version != null ? inst.Version.Tag : "?") + " " + inst.Flavor) + L("  dans ", "  in ") + s.InstallDir);
+                if (!checkOnly && s.AutoClearCache) try { u.CleanStalePipelines(); } catch (Exception ex) { log(L("Cache de l'ancien pilote : ", "Old driver's cache: ") + ex.Message); }
                 var plan = u.MakePlan(u.FetchReleases(), inst, full);
                 if (plan == null) { log(L("Aucune release pour cette carte.", "No release for this graphics card.")); return 3; }
                 log(L("Dernière : ", "Latest: ") + plan.Release.Version.Tag + "  (" + u.LastSource + ")");

@@ -32,6 +32,8 @@ After an update, if **any** release between your old version and the new one say
 
 `cache\dstorage` (decompressed game data) and `cache\images` (translated game modules) do not depend on the LARP version and are never cleared. The **Clear shader cache** button does the same cleanup by hand.
 
+**Graphics driver updates.** Compiled pipelines also depend on the graphics driver. LARP keeps them in one folder per driver version, `cache\pipelines\blobs-…-<driver>-plain`. After a driver update (NVIDIA app, AMD Adrenalin, Windows Update), the game recompiles every pipeline into a new folder, even if LARP itself did not change. The old folder (several GB) is never read again. The launcher deletes it when it opens, once the game has run on the new driver. Until then it keeps the old folder and only notes in the log that the next launch will recompile. With `auto_clear_cache = 0` it deletes nothing.
+
 ### Faster shader compiling
 
 LARP compiles shaders with a number of workers it picks from your RAM: **4 up to 16 GB**, 6 up to 24 GB, 12 up to 32 GB. On a 16 GB PC with a 12-thread CPU, only 4 workers run, so about a third of the CPU does the first compile. A Windows Defender exclusion does not change that.
@@ -85,7 +87,7 @@ The launcher creates `launcher.ini` next to the exe the first time it runs.
 | `auto_update` | `1` | check and install updates when the launcher opens |
 | `close_on_play` | `1` | close the launcher once the game starts |
 | `require_hash` | `0` | `1` to refuse a zip whose SHA-256 is missing from the release notes |
-| `auto_clear_cache` | `1` | after an update marked "Shader Cache Impact: FULL", delete the old shader cache |
+| `auto_clear_cache` | `1` | delete shader cache LARP can no longer use: after an update marked "Shader Cache Impact: FULL", and the pipelines of a graphics driver that is no longer installed |
 | `language` | `auto` | `auto` (follows Windows), `en` or `fr` |
 | `compile_threads` | `auto` | shader compile workers (`LARP_PRELOAD_THREADS`): `auto` = LARP's RAM-capped choice, or `1`-`32` |
 | `LARP_*` | (none) | any other LARP switch, passed to the game (e.g. `LARP_HDR = 1`) |
