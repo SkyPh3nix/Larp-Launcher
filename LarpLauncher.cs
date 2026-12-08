@@ -63,6 +63,8 @@ namespace LarpLauncher
                                                 // and the pipeline folders of drivers no longer installed
         public string Language = "auto";        // auto | en | fr
         public string CompileThreads = "auto";  // auto | 1..32 -> LARP_PRELOAD_THREADS
+        public bool SelfUpdate = true;          // look for a newer launcher at start and offer it
+        public int SavesToKeep = 10;            // save backups (data\ + ini files) kept in .larp-launcher\saves
         // Any LARP_* key written in launcher.ini, passed to the game as is (launch.ps1 itself wipes LARP_* from the shell).
         public List<KeyValuePair<string, string>> LarpEnv = new List<KeyValuePair<string, string>>();
 
@@ -104,6 +106,8 @@ namespace LarpLauncher
                     case "auto_clear_cache": s.AutoClearCache = Bool(v); break;
                     case "language": s.Language = v.ToLowerInvariant(); break;
                     case "compile_threads": s.CompileThreads = v.ToLowerInvariant(); break;
+                    case "self_update": s.SelfUpdate = Bool(v); break;
+                    case "saves_to_keep": { int n; if (int.TryParse(v, out n) && n >= 0) s.SavesToKeep = n; } break;
                     default:
                         if (Regex.IsMatch(k, "^larp_[a-z0-9_]+$") && v.Length > 0)
                             s.LarpEnv.Add(new KeyValuePair<string, string>(k.ToUpperInvariant(), v));
@@ -153,6 +157,11 @@ namespace LarpLauncher
             sb.AppendLine("; Shader/pipeline compile workers (LARP_PRELOAD_THREADS). auto = LARP's own choice, capped by RAM:");
             sb.AppendLine(";   4 up to 16 GB, 6 up to 24 GB, 12 up to 32 GB. A number (1-32) lifts the cap; each worker adds ~0.5 GB.");
             sb.AppendLine("compile_threads = " + CompileThreads);
+            sb.AppendLine("; 1 = look for a newer LarpLauncher.exe at start and offer to install it (SHA-256 checked).");
+            sb.AppendLine("self_update = " + B(SelfUpdate));
+            sb.AppendLine("; Before each update, data\\ (saves), options.ini and controls.ini are zipped to .larp-launcher\\saves.");
+            sb.AppendLine("; How many zips to keep (0 = no save backup).");
+            sb.AppendLine("saves_to_keep = " + SavesToKeep.ToString(CultureInfo.InvariantCulture));
             sb.AppendLine("; Any other LARP_* switch, one per line (e.g. LARP_HDR = 1), is passed to the game.");
             foreach (var kv in LarpEnv) sb.AppendLine(kv.Key + " = " + kv.Value);
             File.WriteAllText(FilePath, sb.ToString(), new UTF8Encoding(false));
@@ -188,10 +197,13 @@ namespace LarpLauncher
                 if (a != b) return a.CompareTo(b);
             }
             if (Suffix == o.Suffix) return 0;
-            if (Suffix.Length == 0) return -1;
-            if (o.Suffix.Length == 0) return 1;
+            // A release candidate or beta (v1.2.6-rc.2) comes before its final release; a build suffix (-amd.2) after.
+            if (Suffix.Length == 0) return IsPre(o.Suffix) ? 1 : -1;
+            if (o.Suffix.Length == 0) return IsPre(Suffix) ? -1 : 1;
             return CompareSuffix(Suffix, o.Suffix);
         }
+
+        static bool IsPre(string suffix) { return Regex.IsMatch(suffix, @"^(rc|alpha|beta|pre|preview|dev)(\b|\d)", RegexOptions.IgnoreCase); }
 
         static int CompareSuffix(string a, string b)
         {
@@ -385,10 +397,12 @@ namespace LarpLauncher
             return host;
         }
 
+        // No ETag cache: GitHub's release lists carry download counters, so their ETag changes all the time, and an
+        // anonymous 304 counts against the 60 requests/hour limit anyway (tested). The mirror fallback covers the limit.
         static string GetString(string url)
         {
             var req = (HttpWebRequest)WebRequest.Create(url);
-            req.UserAgent = "LarpLauncher/1.0";
+            req.UserAgent = "LarpLauncher/" + Program.Version;
             req.Timeout = 15000; req.ReadWriteTimeout = 30000;
             if (req.RequestUri.Host.Equals("api.github.com", StringComparison.OrdinalIgnoreCase)) req.Accept = "application/vnd.github+json";
             try
@@ -399,8 +413,8 @@ namespace LarpLauncher
             }
             catch (WebException ex)
             {
-                // 403 from GitHub is usually its 60 requests/hour limit for anonymous clients; 451 a legal takedown.
                 var r = ex.Response as HttpWebResponse;
+                // 403 from GitHub is usually its 60 requests/hour limit for anonymous clients; 451 a legal takedown.
                 if (r != null) throw new Exception("HTTP " + (int)r.StatusCode + (r.StatusCode == HttpStatusCode.Forbidden && r.Headers["X-RateLimit-Remaining"] == "0" ? L(" (limite de requêtes GitHub atteinte)", " (GitHub request limit reached)") : ""));
                 throw new Exception(ex.Message);
             }
@@ -412,6 +426,14 @@ namespace LarpLauncher
         {
             var urls = new List<string> { S.ApiUrl };
             if (!string.IsNullOrEmpty(S.FallbackApiUrl) && S.FallbackApiUrl != S.ApiUrl) urls.Add(S.FallbackApiUrl);
+            string source;
+            var list = FetchFrom(urls, out source);
+            LastSource = source;
+            return list;
+        }
+
+        List<Release> FetchFrom(List<string> urls, out string source)
+        {
             Exception last = null;
             for (int i = 0; i < urls.Count; i++)
             {
@@ -419,7 +441,7 @@ namespace LarpLauncher
                 {
                     var list = ParseReleases(GetString(urls[i]));
                     if (list.Count == 0) throw new Exception(L("aucune release", "no releases"));
-                    LastSource = SourceName(urls[i]);
+                    source = SourceName(urls[i]);
                     return list;
                 }
                 catch (Exception ex)
@@ -431,6 +453,151 @@ namespace LarpLauncher
             }
             throw new Exception(L("impossible de lire les releases : ", "cannot read the releases: ") + (last != null ? last.Message : "?"));
         }
+
+        // Since v1.2.5 LARP attaches its hashes as a sha256.txt asset ("<sha256>  <file name>" per line) instead of
+        // printing them in the notes. Used when the notes have none for this zip.
+        string HashFromSumsFile(Release rel, string assetName)
+        {
+            var sums = rel.Assets.FirstOrDefault(a => a.Url != null && Regex.IsMatch(a.Name ?? "", @"^(sha256(sums)?(\.txt)?|.*\.sha256)$", RegexOptions.IgnoreCase));
+            if (sums == null) return null;
+            try
+            {
+                foreach (var line in GetString(sums.Url).Split('\n'))
+                {
+                    var m = Regex.Match(line.Trim(), @"^([0-9A-Fa-f]{64})\s+\*?(.+)$");
+                    if (m.Success && string.Equals(m.Groups[2].Value.Trim(), assetName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Log(L("SHA-256 lu dans ", "SHA-256 read from ") + sums.Name + ".");
+                        return m.Groups[1].Value.ToUpperInvariant();
+                    }
+                }
+            }
+            catch (Exception ex) { Log(sums.Name + L(" illisible : ", " unreadable: ") + ex.Message); }
+            return null;
+        }
+
+        // ------------------------------------------------ the launcher's own updates
+        const string SelfGitHubApi = "https://api.github.com/repos/SkyPh3nix/Larp-Launcher/releases?per_page=10";
+        const string SelfMirrorApi = "https://git.gtahub.st/api/v1/repos/Sky_Ph3nix/Larp-Launcher/releases?limit=10";
+        const string SelfAsset = "LarpLauncher.exe";
+
+        public class SelfRelease { public Release Release; public Asset Asset; public string Hash; }
+
+        // The newest launcher release above this one, or null. Pre-releases are never offered.
+        public SelfRelease CheckSelf()
+        {
+            string source;
+            var list = FetchFrom(new List<string> { SelfGitHubApi, SelfMirrorApi }, out source);
+            var me = Ver.Parse(Program.Version);
+            var best = list.Where(r => !r.Prerelease && r.Assets.Any(a => string.Equals(a.Name, SelfAsset, StringComparison.OrdinalIgnoreCase)))
+                           .OrderByDescending(r => r.Version).FirstOrDefault();
+            if (best == null || best.Version.CompareTo(me) <= 0) return null;
+            return new SelfRelease
+            {
+                Release = best,
+                Asset = best.Assets.First(a => string.Equals(a.Name, SelfAsset, StringComparison.OrdinalIgnoreCase)),
+                Hash = best.HashOf(SelfAsset) ?? HashFromSumsFile(best, SelfAsset)
+            };
+        }
+
+        public static string SelfPath { get { return System.Reflection.Assembly.GetEntryAssembly().Location; } }
+
+        // Downloads the new exe next to this one, checks its size and the SHA-256 printed in that release's notes,
+        // then swaps the files: Windows lets a running exe be renamed, so this one becomes LarpLauncher.exe.old and
+        // the new one takes its name. The .old file is deleted by the next start (CleanupSelf). Returns the new path.
+        public string InstallSelf(SelfRelease su)
+        {
+            if (su.Hash == null) throw new Exception(L("pas de SHA-256 pour LarpLauncher.exe dans les notes de ", "no SHA-256 for LarpLauncher.exe in the notes of ") + su.Release.Version.Tag + L(" : mise à jour du launcher refusée", ": launcher update refused"));
+            string exe = SelfPath, fresh = exe + ".new", old = exe + ".old";
+            Log(L("Téléchargement du launcher ", "Downloading launcher ") + su.Release.Version.Tag);
+            Download(su.Asset.Url, fresh, su.Asset.Size);
+            long got = new FileInfo(fresh).Length;
+            string sha = Sha256(fresh);
+            if ((su.Asset.Size > 0 && got != su.Asset.Size) || sha != su.Hash)
+            {
+                File.Delete(fresh);
+                throw new Exception(L("le launcher téléchargé ne correspond pas aux notes de version (SHA-256 ", "the downloaded launcher does not match its release notes (SHA-256 ") + sha + L(", attendu ", ", expected ") + su.Hash + L(") : rien n'a été remplacé", "): nothing was replaced"));
+            }
+            if (File.Exists(old)) File.Delete(old);
+            File.Move(exe, old);
+            try { File.Move(fresh, exe); }
+            catch { File.Move(old, exe); throw; }
+            Log(L("Launcher mis à jour : ", "Launcher updated: ") + Program.Version + " -> " + su.Release.Version.Tag.TrimStart('v') + L(" (SHA-256 conforme).", " (SHA-256 matches)."));
+            return exe;
+        }
+
+        // The previous exe can still be exiting when the new one starts: try for a few seconds.
+        public static void CleanupSelf()
+        {
+            string old = SelfPath + ".old";
+            for (int i = 0; i < 20 && File.Exists(old); i++)
+            {
+                try { File.Delete(old); } catch { System.Threading.Thread.Sleep(500); }
+            }
+        }
+
+        // ------------------------------------------------ saves
+        // Zips data\ (saves), options.ini, controls.ini and game-dir.txt to .larp-launcher\saves before an update, and
+        // keeps the newest SavesToKeep. Updates never write there, but a new LARP version could damage a save when it
+        // loads it. Returns the zip, or null when there was nothing to keep.
+        public string BackupSaves(string label)
+        {
+            if (S.SavesToKeep <= 0) return null;
+            string inst = Path.GetFullPath(S.InstallDir), data = Path.Combine(inst, "data");
+            var loose = new[] { "options.ini", "controls.ini", "game-dir.txt" }.Select(n => Path.Combine(inst, n)).Where(File.Exists).ToList();
+            bool hasData = Directory.Exists(data) && Directory.EnumerateFiles(data, "*", SearchOption.AllDirectories).Any();
+            if (!hasData && loose.Count == 0) return null;
+            string dir = Path.Combine(Work, "saves");
+            Directory.CreateDirectory(dir);
+            string zip = Path.Combine(dir, DateTime.Now.ToString("yyyy-MM-dd_HHmmss", CultureInfo.InvariantCulture) + "_" + Regex.Replace(label, @"[^0-9A-Za-z.\-]", "") + ".zip");
+            string part = zip + ".part";
+            if (File.Exists(part)) File.Delete(part);
+            using (var z = ZipFile.Open(part, ZipArchiveMode.Create))
+            {
+                if (hasData)
+                    foreach (var f in Directory.GetFiles(data, "*", SearchOption.AllDirectories))
+                        z.CreateEntryFromFile(f, "data/" + f.Substring(data.Length + 1).Replace('\\', '/'));
+                foreach (var f in loose) z.CreateEntryFromFile(f, Path.GetFileName(f));
+            }
+            File.Move(part, zip);
+            foreach (var oldZip in new DirectoryInfo(dir).GetFiles("*.zip").OrderByDescending(f => f.Name).Skip(S.SavesToKeep))
+                try { oldZip.Delete(); } catch { }
+            return zip;
+        }
+
+        // ------------------------------------------------ larp.exe changed by another tool
+        // Patchers and translations (LARP-Patcher, larp-ru...) rewrite bin\larp.exe; an update puts the official one back
+        // and their change is gone. The launcher keeps the SHA-256 of the larp.exe it installed to notice that first.
+        string ExeRecord { get { return Path.Combine(Work, "larp-exe.sha256"); } }
+
+        void RecordLarpExe()
+        {
+            try { Directory.CreateDirectory(Work); File.WriteAllText(ExeRecord, Sha256(Path.Combine(S.InstallDir, "bin", "larp.exe"))); } catch { }
+        }
+
+        // SHA-256 of bin\larp.exe when it is not the one the launcher installed, else null.
+        public string ModifiedLarpExe()
+        {
+            string exe = Path.Combine(S.InstallDir, "bin", "larp.exe");
+            if (!File.Exists(exe)) return null;
+            if (!File.Exists(ExeRecord))
+            {
+                // Installed by a launcher before 1.5: larp.exe is still the launcher's copy if nothing wrote it since.
+                // It then carries the zip's timestamp: whole even seconds (zip times have a 2-second step), and that
+                // time comes from the build machine's clock, so it can even be later than the install. A tool that
+                // rewrote the file leaves the time of the write, with its fraction of a second.
+                string it = Path.Combine(Work, "installed.txt");
+                var written = File.GetLastWriteTimeUtc(exe);
+                bool zipStamped = written.Ticks % TimeSpan.FromSeconds(2).Ticks == 0;
+                if (File.Exists(it) && (zipStamped || written <= File.GetLastWriteTimeUtc(it))) RecordLarpExe();
+                return null;
+            }
+            string cur = Sha256(exe);
+            return string.Equals(cur, File.ReadAllText(ExeRecord).Trim(), StringComparison.OrdinalIgnoreCase) ? null : cur;
+        }
+
+        // Asked before an update replaces a modified larp.exe; false cancels the update. The window shows a dialog.
+        public Func<bool> ConfirmReplaceModified = () => true;
 
         List<Release> ParseReleases(string json)
         {
@@ -529,10 +696,23 @@ namespace LarpLauncher
             return n > 0 && n < sb.Capacity ? sb.ToString() : full;
         }
 
-        public void Apply(Plan plan)
+        // Returns false when the update was called off (a modified larp.exe the user wants to keep).
+        public bool Apply(Plan plan)
         {
             if (LarpRunning()) throw new Exception(L("larp.exe est en cours d'exécution : ferme le jeu avant de mettre à jour.", "larp.exe is running: close the game before updating."));
             Directory.CreateDirectory(Work);
+            var before = ReadInstalled();
+            string modified = ModifiedLarpExe();
+            if (modified != null)
+            {
+                Log(L("bin\\larp.exe a été modifié depuis son installation (patch, traduction… ?). La mise à jour le remplace par celui de LARP : il faudra réappliquer ta modification.",
+                      "bin\\larp.exe was changed since it was installed (a patch, a translation...?). The update replaces it with LARP's own: you will have to apply your change again."));
+                if (!ConfirmReplaceModified())
+                {
+                    Log(L("Mise à jour annulée : ton larp.exe modifié est gardé.", "Update called off: your modified larp.exe is kept."));
+                    return false;
+                }
+            }
             string zip = Path.Combine(Work, plan.Asset.Name);
             string staging = Path.Combine(Work, "staging");
             string backup = Path.Combine(Work, "backup");
@@ -546,6 +726,7 @@ namespace LarpLauncher
 
             // 2. verify
             Progress(-1, L("Vérification SHA-256", "Checking SHA-256"));
+            if (plan.Hash == null) plan.Hash = HashFromSumsFile(plan.Release, plan.Asset.Name);
             string sha = Sha256(zip);
             if (plan.Hash != null)
             {
@@ -562,12 +743,27 @@ namespace LarpLauncher
             var files = Extract(zip, staging);
             if (!File.Exists(Path.Combine(staging, "bin", "larp.exe"))) throw new Exception(L("l'archive ne contient pas bin\\larp.exe", "the archive has no bin\\larp.exe"));
 
-            // 4. back up what will be replaced, then copy over
+            // 4. zip the saves, back up what will be replaced, then copy over
+            if (before != null)
+            {
+                Progress(-1, L("Sauvegarde de data\\", "Backing up data\\"));
+                try
+                {
+                    string saves = BackupSaves(before.Version != null ? before.Version.Tag : "unknown");
+                    if (saves != null) Log(L("Saves et réglages sauvegardés : ", "Saves and settings backed up: ") + saves);
+                }
+                catch (Exception ex) { Log(L("Attention : sauvegarde de data\\ impossible (", "Warning: could not back up data\\ (") + ex.Message + L("). Les mises à jour ne touchent pas data\\ ; on continue.", "). Updates never touch data\\; going on.")); }
+            }
             Progress(-1, L("Installation", "Installing"));
             if (Directory.Exists(backup)) Directory.Delete(backup, true);
             Directory.CreateDirectory(backup);
             string inst = Path.GetFullPath(S.InstallDir);
             Directory.CreateDirectory(inst);
+            // Revert update puts the previous larp.exe back: keep what the launcher knew of it for that moment.
+            string backupRecord = Path.Combine(Work, "backup-larp-exe.sha256");
+            if (File.Exists(ExeRecord)) File.Copy(ExeRecord, backupRecord, true); else if (File.Exists(backupRecord)) File.Delete(backupRecord);
+            if (modified != null)
+                try { File.Copy(Path.Combine(inst, "bin", "larp.exe"), Path.Combine(Work, "larp-modified.exe"), true); } catch { }
 
             // bin\shader-replace is shipped whole by every zip: replace the folder so that no override from an
             // older version stays behind.
@@ -604,7 +800,7 @@ namespace LarpLauncher
                 throw;
             }
 
-            if (plan.CacheFullAt != null)
+            if (plan.CacheFullAt != null && ShaderCacheSize() > 0)
             {
                 if (S.AutoClearCache)
                 {
@@ -616,12 +812,15 @@ namespace LarpLauncher
 
             File.WriteAllText(Path.Combine(Work, "installed.txt"),
                 plan.Release.Version.Tag + "\r\n" + plan.Asset.Name + "\r\n" + sha + "\r\n" + DateTime.Now.ToString("s") + "\r\n");
+            RecordLarpExe();
+            if (modified != null) Log(L("Ton larp.exe modifié est gardé dans ", "Your modified larp.exe is kept in ") + Path.Combine(Work, "larp-modified.exe") + ".");
             try { Directory.Delete(staging, true); File.Delete(zip); } catch { }
             bool backedUp = Directory.EnumerateFileSystemEntries(backup).Any();
             if (!backedUp) Directory.Delete(backup, true);
             try { ApplyGameEnv(); } catch (Exception ex) { Log("launch.ps1: " + ex.Message); }
             Log(L("Installé : ", "Installed: ") + plan.Release.Version.Tag + " (" + files.Count + L(" fichiers).", " files).")
                 + (backedUp ? L(" Sauvegarde de l'ancienne version dans ", " Backup of the previous version in ") + backup : ""));
+            return true;
         }
 
         void Rollback(string inst, string backup, List<string> done, bool srMoved)
@@ -782,6 +981,8 @@ namespace LarpLauncher
                 File.Copy(f, dst, true);
             }
             Directory.Delete(backup, true);
+            string backupRecord = Path.Combine(Work, "backup-larp-exe.sha256");
+            if (File.Exists(backupRecord)) File.Copy(backupRecord, ExeRecord, true); else if (File.Exists(ExeRecord)) File.Delete(ExeRecord);
             Log(L("Ancienne version restaurée.", "Previous version restored."));
         }
 
@@ -825,7 +1026,7 @@ namespace LarpLauncher
         void Download(string url, string dst, long expected)
         {
             var req = (HttpWebRequest)WebRequest.Create(url);
-            req.UserAgent = "LarpLauncher/1.0";
+            req.UserAgent = "LarpLauncher/" + Program.Version;
             req.AllowAutoRedirect = true;
             req.Timeout = 30000; req.ReadWriteTimeout = 60000;
             string part = dst + ".part";
@@ -871,6 +1072,8 @@ namespace LarpLauncher
         readonly string logFile;
 
         Label lblInstalled, lblLatest, lblStatus;
+        LinkLabel lnkSelf;
+        Updater.SelfRelease selfRelease;
         ProgressBar bar;
         Button btnX, btnS, btnCheck, btnFull, btnConfigure, btnFolder, btnRestore, btnNotes, btnCache;
         CheckBox chkAuto, chkClose, chkCache;
@@ -906,8 +1109,17 @@ namespace LarpLauncher
             U = new Updater(s);
             U.Log = msg => Ui(() => AddLog(msg));
             U.Progress = (p, t) => Ui(() => SetProgress(p, t));
+            U.ConfirmReplaceModified = () =>
+            {
+                bool yes = false;
+                Invoke((Action)(() => yes = MessageBox.Show(this,
+                    L("bin\\larp.exe a été modifié depuis son installation (un patch, une traduction… ?).\n\nLa mise à jour le remplace par le larp.exe officiel : ta modification sera perdue et il faudra la réappliquer. Une copie de ton larp.exe modifié est gardée.\n\nOui : mettre à jour quand même\nNon : garder ma version modifiée pour l'instant",
+                      "bin\\larp.exe was changed since it was installed (a patch, a translation...?).\n\nThe update replaces it with the official larp.exe: your change is lost and you will have to apply it again. A copy of your modified larp.exe is kept.\n\nYes: update anyway\nNo: keep my modified version for now"),
+                    Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes));
+                return yes;
+            };
 
-            Text = "LARP Launcher";
+            Text = "LARP Launcher " + Program.Version;
             ClientSize = new Size(560, 504);
             FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -929,7 +1141,13 @@ namespace LarpLauncher
                                      "LARP is gamingwithhomie's Community Enhanced Fork (github.com/larpcity/larp).\nReleases are downloaded from GitHub, or from the GTA HUB mirror\n(git.gtahub.st/github/gamingwithhomie--larp) when GitHub does not answer."));
             lblInstalled = new Label { AutoSize = true, Location = new Point(300, 18) };
             lblLatest = new Label { AutoSize = true, Location = new Point(300, 40), ForeColor = Dim };
-            Controls.AddRange(new Control[] { title, sub, lblInstalled, lblLatest });
+            lnkSelf = new LinkLabel
+            {
+                AutoSize = true, Location = new Point(300, 61), Visible = false, BackColor = Bg,
+                LinkColor = Accent, ActiveLinkColor = Fg, VisitedLinkColor = Accent, LinkBehavior = LinkBehavior.HoverUnderline
+            };
+            lnkSelf.LinkClicked += (o, e) => InstallSelf();
+            Controls.AddRange(new Control[] { title, sub, lblInstalled, lblLatest, lnkSelf });
 
             btnX = Big(L("Jouer  ·  Series X", "Play  ·  Series X"), new Point(18, 84), 256);
             btnS = Big(L("Jouer  ·  Series S", "Play  ·  Series S"), new Point(286, 84), 256);
@@ -1006,10 +1224,42 @@ namespace LarpLauncher
             Shown += (o, e) =>
             {
                 RefreshInstalled();
-                Task.Run(() => U.PurgeTrash());
+                Task.Run(() => { U.PurgeTrash(); Updater.CleanupSelf(); });
+                if (S.SelfUpdate) CheckSelf();
                 if (U.ReadInstalled() == null) { FirstInstall(); return; }
                 CheckAndUpdate(false, S.AutoUpdate);
             };
+        }
+
+        // In the background, next to the LARP check: a newer launcher shows a link under the versions.
+        void CheckSelf()
+        {
+            Task.Run(() => U.CheckSelf()).ContinueWith(t => Ui(() =>
+            {
+                if (t.Exception != null) { AddLog(L("Mise à jour du launcher : vérification impossible (", "Launcher update: could not check (") + t.Exception.GetBaseException().Message + ")"); return; }
+                selfRelease = t.Result;
+                if (selfRelease == null) return;
+                string v = selfRelease.Release.Version.Tag;
+                lnkSelf.Text = L("Launcher " + v + " disponible : installer", "Launcher " + v + " available: install");
+                lnkSelf.Visible = true;
+                AddLog(L("Nouvelle version du launcher : ", "New launcher version: ") + v + L(" (tu as ", " (you have ") + Program.Version + L("). Clique sur le lien en haut pour l'installer.", "). Click the link at the top to install it."));
+            }));
+        }
+
+        void InstallSelf()
+        {
+            if (busy || selfRelease == null) return;
+            var su = selfRelease;
+            if (MessageBox.Show(this, L("Installer le launcher ", "Install launcher ") + su.Release.Version.Tag + L(" ?\n\nIl est téléchargé, vérifié (SHA-256 des notes de version), puis le launcher redémarre.\nTes réglages (launcher.ini) sont gardés.",
+                                                                      "?\n\nIt is downloaded, checked (SHA-256 from the release notes), then the launcher restarts.\nYour settings (launcher.ini) are kept."),
+                    Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+            string exe = null;
+            Run(() => { exe = U.InstallSelf(su); }, () =>
+            {
+                if (exe == null) return;
+                try { Process.Start(new ProcessStartInfo(exe) { WorkingDirectory = Path.GetDirectoryName(exe) }); Close(); }
+                catch (Exception ex) { AddLog(L("Redémarre le launcher à la main (", "Restart the launcher by hand (") + ex.Message + ")."); }
+            });
         }
 
         // Nothing at install_dir: offer to install there or in a folder of the user's choice.
@@ -1174,7 +1424,7 @@ namespace LarpLauncher
                 if (plan.Asset == null) { U.Progress(100, L("À jour (", "Up to date (") + plan.Release.Version.Tag + ")"); return; }
                 U.Log(L("Mise à jour disponible : ", "Update available: ") + plan.Release.Version.Tag + " — " + plan.Why);
                 if (!install) { U.Progress(0, L("Mise à jour ", "Update ") + plan.Release.Version.Tag + L(" disponible : clique sur « Vérifier les mises à jour »", " available: click \"Check for updates\"")); return; }
-                U.Apply(plan);
+                if (!U.Apply(plan)) { U.Progress(0, L("Mise à jour ", "Update ") + plan.Release.Version.Tag + L(" annulée : larp.exe modifié gardé", " called off: modified larp.exe kept")); return; }
                 U.Progress(100, L("À jour (", "Up to date (") + plan.Release.Version.Tag + ")");
                 U.Log(L("Le premier lancement recompile les shaders (voir les notes de version) : il peut être long.", "The first launch recompiles the shaders (see the release notes): it can take a while."));
             }).ContinueWith(t => Ui(() =>
@@ -1226,6 +1476,9 @@ namespace LarpLauncher
         [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool AttachConsole(int pid);
         static string L(string fr, string en) { return Lang.T(fr, en); }
 
+        // This launcher's version, compared with the tags of its own releases for self-update.
+        public const string Version = "1.5.0";
+
         [STAThread]
         static int Main(string[] args)
         {
@@ -1236,7 +1489,7 @@ namespace LarpLauncher
             string logPath = Path.Combine(exeDir, "launcher.log");
 
             // Headless: LarpLauncher.exe --update [--full] | --check | --restore | --clear-cache   [--install-dir DIR]
-            bool headless = false, full = false, checkOnly = false, restore = false, clearCache = false, applyEnv = false;
+            bool headless = false, full = false, checkOnly = false, restore = false, clearCache = false, applyEnv = false, selfUpdate = false;
             for (int i = 0; i < args.Length; i++)
             {
                 switch (args[i].ToLowerInvariant())
@@ -1247,8 +1500,24 @@ namespace LarpLauncher
                     case "--restore": restore = true; headless = true; break;
                     case "--clear-cache": clearCache = true; break;
                     case "--apply-env": applyEnv = true; break;
+                    case "--self-update": selfUpdate = true; break;
                     case "--install-dir": if (i + 1 < args.Length) s.InstallDir = args[++i]; break;
                 }
+            }
+            if (selfUpdate)
+            {
+                AttachConsole(-1);
+                var u = new Updater(s);
+                u.Log = m => { Console.WriteLine(m); try { File.AppendAllText(logPath, DateTime.Now.ToString("s") + "  " + m + "\r\n"); } catch { } };
+                try
+                {
+                    Updater.CleanupSelf();
+                    var su = u.CheckSelf();
+                    if (su == null) { u.Log(L("Launcher à jour (", "Launcher up to date (") + Version + ")."); return 0; }
+                    u.InstallSelf(su);
+                    return 0;
+                }
+                catch (Exception ex) { u.Log(L("ERREUR : ", "ERROR: ") + ex.Message); return 1; }
             }
             if (applyEnv)
             {
@@ -1293,6 +1562,8 @@ namespace LarpLauncher
             {
                 var inst = u.ReadInstalled();
                 log(L("Installé : ", "Installed: ") + (inst == null ? L("rien", "nothing") : (inst.Version != null ? inst.Version.Tag : "?") + " " + inst.Flavor) + L("  dans ", "  in ") + s.InstallDir);
+                if (inst != null && u.ModifiedLarpExe() != null)
+                    log(L("Note : bin\\larp.exe a été modifié depuis son installation (patch ?). Une mise à jour le remplace par l'officiel.", "Note: bin\\larp.exe was changed since it was installed (a patch?). An update replaces it with the official one."));
                 if (!checkOnly && s.AutoClearCache) try { u.CleanStalePipelines(); } catch (Exception ex) { log(L("Cache de l'ancien pilote : ", "Old driver's cache: ") + ex.Message); }
                 var plan = u.MakePlan(u.FetchReleases(), inst, full);
                 if (plan == null) { log(L("Aucune release pour cette carte.", "No release for this graphics card.")); return 3; }
@@ -1302,8 +1573,7 @@ namespace LarpLauncher
                 if (plan.CacheFullAt != null)
                     log(L("Cache : ", "Cache: ") + plan.CacheFullAt + L(" le rend inutilisable -> ", " makes it unusable -> ") + (s.AutoClearCache ? L("sera vidé", "will be cleared") : L("à vider (auto_clear_cache = 0)", "clear it by hand (auto_clear_cache = 0)")) + " (" + Updater.Gb(u.ShaderCacheSize()) + ")");
                 if (checkOnly) return 10;
-                u.Apply(plan);
-                return 0;
+                return u.Apply(plan) ? 0 : 2;
             }
             catch (Exception ex) { log(L("ERREUR : ", "ERROR: ") + ex.Message); return 1; }
         }
