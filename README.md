@@ -13,7 +13,7 @@ Updating LARP means "extract the zip over your existing folder". But every relea
 When it opens (it can be turned off), the launcher:
 
 1. reads the installed version from `BUILD.txt` (NVIDIA or AMD build);
-2. asks GitHub for the latest LARP release, and the GTA HUB mirror if GitHub does not answer;
+2. asks GitHub for the latest LARP release, and the GTA HUB mirror if GitHub does not answer or lists no release;
 3. downloads **`-UPDATE.zip`** (~17 MB) when you are on the release just before it, and **`-FULL.zip`** (~130 MB) when you skipped versions, as the release notes recommend;
 4. checks the download size and the **SHA-256** published by LARP (in the release notes, or in the `sha256.txt` attached to the release), and stops if they do not match;
 5. zips your saves and settings (see [Save backups](#save-backups));
@@ -28,6 +28,20 @@ Updates never write to `data\`, but a new LARP version could damage a save when 
 ### Patched `larp.exe`
 
 Some tools rewrite `bin\larp.exe`, for example binary patchers or translations. An update puts LARP's own `larp.exe` back, and their change is gone. The launcher remembers the SHA-256 of the `larp.exe` it installed. If the file changed since, it asks before updating. If you update anyway, it keeps a copy of your modified exe in `CNF-Larp\.larp-launcher\larp-modified.exe`, and you apply your patch again afterwards. The command line updates without asking, and only logs a note.
+
+### Crash help and the NVIDIA shader heap
+
+On NVIDIA cards, LARP needs the driver's shader heap above its default of 512 MiB. Otherwise the game dies with **"device removed" (`0x887A0005`, exit code `-2005270523`)**. LARP's own fix is to run `larp.exe nv-profile --mb 2048` once, from an Administrator PowerShell. It writes a "Larp (shader heap)" profile into the driver.
+
+When it opens, the launcher reads the heap with `larp.exe nv-profile` (read-only, no rights needed). If the heap is below 1024 MiB, it offers to run that command for you. Windows then asks for Administrator rights once. The setting stays in the driver across LARP updates. A clean driver install can remove it, and the launcher then asks again. Turn the check off with `nvidia_heap_check = 0`, or run it from the command line with `--fix-nv-heap`.
+
+The launcher also reads the end of `logs\play.log` once after each game session. If the last run stopped on an error, it says so in its log. For a "device removed" crash, it gives the known causes:
+- the heap above;
+- a hand-made NVIDIA Profile Inspector profile that names `larp.exe` (delete it);
+- an unstable driver or overclock;
+- full video memory (try Series S).
+
+For a bug report, it suggests `LARP_D3D12_DRED = 1`. For any other fatal error, it shows LARP's last error line and points to `play.log`.
 
 ### Launcher updates
 
@@ -107,6 +121,7 @@ The launcher creates `launcher.ini` next to the exe the first time it runs.
 | `compile_threads` | `auto` | shader compile workers (`LARP_PRELOAD_THREADS`): `auto` = LARP's RAM-capped choice, or `1`-`32` |
 | `self_update` | `1` | look for a newer launcher when it opens and offer to install it |
 | `saves_to_keep` | `10` | save backups kept in `.larp-launcher\saves` (`0` = none) |
+| `nvidia_heap_check` | `1` | check NVIDIA's shader heap when the launcher opens and offer to raise it to 2048 MiB |
 | `LARP_*` | (none) | any other LARP switch, passed to the game (e.g. `LARP_HDR = 1`) |
 
 ## Command line
@@ -118,6 +133,7 @@ LarpLauncher.exe --restore          restore the backup of the last update
 LarpLauncher.exe --clear-cache      delete cache\shaders and cache\pipelines
 LarpLauncher.exe --apply-env        write the launcher.ini switches into bin\launch.ps1
 LarpLauncher.exe --self-update      install a newer LarpLauncher.exe, if there is one
+LarpLauncher.exe --fix-nv-heap      raise NVIDIA's shader heap to 2048 MiB if it is below 1024 (asks for Administrator)
                  --install-dir DIR  use another install folder for this run
 ```
 

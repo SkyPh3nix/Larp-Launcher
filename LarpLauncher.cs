@@ -64,6 +64,7 @@ namespace LarpLauncher
         public string Language = "auto";        // auto | en | fr
         public string CompileThreads = "auto";  // auto | 1..32 -> LARP_PRELOAD_THREADS
         public bool SelfUpdate = true;          // look for a newer launcher at start and offer it
+        public bool NvidiaHeapCheck = true;     // check NVIDIA's shader heap at start, offer to raise it (0x887A0005 crashes)
         public int SavesToKeep = 10;            // save backups (data\ + ini files) kept in .larp-launcher\saves
         // Any LARP_* key written in launcher.ini, passed to the game as is (launch.ps1 itself wipes LARP_* from the shell).
         public List<KeyValuePair<string, string>> LarpEnv = new List<KeyValuePair<string, string>>();
@@ -107,6 +108,7 @@ namespace LarpLauncher
                     case "language": s.Language = v.ToLowerInvariant(); break;
                     case "compile_threads": s.CompileThreads = v.ToLowerInvariant(); break;
                     case "self_update": s.SelfUpdate = Bool(v); break;
+                    case "nvidia_heap_check": s.NvidiaHeapCheck = Bool(v); break;
                     case "saves_to_keep": { int n; if (int.TryParse(v, out n) && n >= 0) s.SavesToKeep = n; } break;
                     default:
                         if (Regex.IsMatch(k, "^larp_[a-z0-9_]+$") && v.Length > 0)
@@ -159,6 +161,9 @@ namespace LarpLauncher
             sb.AppendLine("compile_threads = " + CompileThreads);
             sb.AppendLine("; 1 = look for a newer LarpLauncher.exe at start and offer to install it (SHA-256 checked).");
             sb.AppendLine("self_update = " + B(SelfUpdate));
+            sb.AppendLine("; 1 = at start, check NVIDIA's shader heap (larp.exe nv-profile) and offer to raise it to 2048 MiB");
+            sb.AppendLine(";     when it is below 1024 MiB: the cause of \"device removed\" crashes (0x887A0005, exit -2005270523).");
+            sb.AppendLine("nvidia_heap_check = " + B(NvidiaHeapCheck));
             sb.AppendLine("; Before each update, data\\ (saves), options.ini and controls.ini are zipped to .larp-launcher\\saves.");
             sb.AppendLine("; How many zips to keep (0 = no save backup).");
             sb.AppendLine("saves_to_keep = " + SavesToKeep.ToString(CultureInfo.InvariantCulture));
@@ -424,12 +429,25 @@ namespace LarpLauncher
         // (repository taken down, outage, request limit).
         public List<Release> FetchReleases()
         {
-            var urls = new List<string> { S.ApiUrl };
-            if (!string.IsNullOrEmpty(S.FallbackApiUrl) && S.FallbackApiUrl != S.ApiUrl) urls.Add(S.FallbackApiUrl);
+            var urls = new List<string> { ListUrl(S.ApiUrl) };
+            if (!string.IsNullOrEmpty(S.FallbackApiUrl) && S.FallbackApiUrl != S.ApiUrl) urls.Add(ListUrl(S.FallbackApiUrl));
             string source;
             var list = FetchFrom(urls, out source);
             LastSource = source;
             return list;
+        }
+
+        // LARP publishes several pre-releases per version (rc, -amd, -arc, -linux): 13 of the mirror's newest 30 were
+        // pre-releases ahead of v1.3.0, and the stable release just before the latest is needed to pick UPDATE.zip.
+        // So ask for the longest page (GitHub 100, Forgejo 50) and, without include_prerelease, let Forgejo leave the
+        // pre-releases out (GitHub has no such filter).
+        string ListUrl(string url)
+        {
+            url = Regex.Replace(url, @"([?&]per_page=)\d+", "${1}100");
+            url = Regex.Replace(url, @"([?&]limit=)\d+", "${1}50");
+            if (!S.IncludePrerelease && url.IndexOf("/api/v1/", StringComparison.OrdinalIgnoreCase) >= 0 && url.IndexOf("pre-release=", StringComparison.OrdinalIgnoreCase) < 0)
+                url += (url.Contains("?") ? "&" : "?") + "pre-release=false";
+            return url;
         }
 
         List<Release> FetchFrom(List<string> urls, out string source)
@@ -437,10 +455,11 @@ namespace LarpLauncher
             Exception last = null;
             for (int i = 0; i < urls.Count; i++)
             {
+                bool empty = false;
                 try
                 {
                     var list = ParseReleases(GetString(urls[i]));
-                    if (list.Count == 0) throw new Exception(L("aucune release", "no releases"));
+                    if (list.Count == 0) { empty = true; throw new Exception(L("aucune release", "no releases")); }
                     source = SourceName(urls[i]);
                     return list;
                 }
@@ -448,7 +467,9 @@ namespace LarpLauncher
                 {
                     last = ex;
                     if (i + 1 < urls.Count)
-                        Log(SourceName(urls[i]) + L(" ne répond pas (", " is not answering (") + ex.Message + L(") : on passe par le ", "): using the ") + SourceName(urls[i + 1]) + ".");
+                        Log(SourceName(urls[i]) + (empty ? L(" ne liste aucune release (retirées du dépôt ?)", " lists no release (removed from the repository?)")
+                                                         : L(" ne répond pas (", " is not answering (") + ex.Message + ")")
+                            + L(" : on passe par le ", ": using the ") + SourceName(urls[i + 1]) + ".");
                 }
             }
             throw new Exception(L("impossible de lire les releases : ", "cannot read the releases: ") + (last != null ? last.Message : "?"));
@@ -675,6 +696,7 @@ namespace LarpLauncher
             string mine = LongPath(Path.Combine(S.InstallDir, "bin", "larp.exe"));
             foreach (var p in Process.GetProcessesByName("larp"))
             {
+                lock (OwnPids) if (OwnPids.Contains(p.Id)) continue; // our own `larp.exe nv-profile`, not the game
                 try
                 {
                     if (string.Equals(LongPath(p.MainModule.FileName), mine, StringComparison.OrdinalIgnoreCase)) return true;
@@ -682,6 +704,136 @@ namespace LarpLauncher
                 catch { return true; }
             }
             return false;
+        }
+
+        static readonly HashSet<int> OwnPids = new HashSet<int>();
+
+        // ------------------------------------------------ NVIDIA shader heap
+        // LARP needs NVIDIA's shader heap (driver setting 0x001ABC0F) above the driver's 512 MiB, or the game dies with
+        // "device removed" (0x887A0005, exit code -2005270523). `larp.exe nv-profile` reads it (no rights needed) and
+        // `larp.exe nv-profile --mb 2048` writes a driver profile for larp.exe (Administrator). Builds before v1.3 have
+        // no such command: then this returns null, as it does without an NVIDIA driver.
+        public class HeapStatus { public int Mb; public bool Set; public string Text; }
+
+        public const int HeapWanted = 2048, HeapEnough = 1024;
+
+        public HeapStatus NvHeap()
+        {
+            string exe = Path.Combine(S.InstallDir, "bin", "larp.exe");
+            if (!File.Exists(exe)) return null;
+            string output;
+            try
+            {
+                var psi = new ProcessStartInfo(exe, "nv-profile --lang en")
+                {
+                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                    WorkingDirectory = Path.GetDirectoryName(exe)
+                };
+                using (var p = new Process { StartInfo = psi })
+                {
+                    p.Start();
+                    lock (OwnPids) OwnPids.Add(p.Id);
+                    try
+                    {
+                        var err = p.StandardError.ReadToEndAsync();
+                        output = p.StandardOutput.ReadToEnd() + "\n" + err.Result;
+                        if (!p.WaitForExit(20000)) { try { p.Kill(); } catch { } return null; }
+                        if (p.ExitCode != 0) return null;
+                    }
+                    finally { lock (OwnPids) OwnPids.Remove(p.Id); }
+                }
+            }
+            catch { return null; }
+            // "larp.exe: in no profile, shader heap not set (the driver's 512 MiB)"
+            var heapLines = output.Split('\n').Select(l => l.Trim()).Where(l => l.IndexOf("shader heap", StringComparison.OrdinalIgnoreCase) >= 0).ToList();
+            var line = heapLines.FirstOrDefault(l => Regex.IsMatch(l, @"\d+\s*MiB")) ?? heapLines.FirstOrDefault();
+            if (line == null) return null;
+            bool notSet = line.IndexOf("not set", StringComparison.OrdinalIgnoreCase) >= 0;
+            var sizes = Regex.Matches(line, @"(\d+)\s*MiB").Cast<Match>().Select(m => int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture)).ToList();
+            if (!notSet && sizes.Count == 0) return null;
+            return new HeapStatus { Mb = notSet ? 512 : sizes.Min(), Set = !notSet, Text = line };
+        }
+
+        // Runs `larp.exe nv-profile --mb 2048` elevated: Windows asks for Administrator rights once. False when the
+        // user said no to that prompt or the heap is still too small afterwards.
+        public bool FixNvHeap()
+        {
+            string exe = Path.Combine(S.InstallDir, "bin", "larp.exe");
+            var psi = new ProcessStartInfo(exe, "nv-profile --mb " + HeapWanted.ToString(CultureInfo.InvariantCulture))
+            {
+                UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden, WorkingDirectory = Path.GetDirectoryName(exe)
+            };
+            try
+            {
+                using (var p = Process.Start(psi))
+                {
+                    lock (OwnPids) OwnPids.Add(p.Id);
+                    try { p.WaitForExit(60000); } finally { lock (OwnPids) OwnPids.Remove(p.Id); }
+                }
+            }
+            catch (System.ComponentModel.Win32Exception ex)
+            {
+                if (ex.NativeErrorCode != 1223) throw; // 1223: the user said no to the Administrator prompt
+                Log(L("Tas de shaders NVIDIA : droits administrateur refusés, rien n'a été changé.", "NVIDIA shader heap: Administrator rights declined, nothing was changed."));
+                return false;
+            }
+            var st = NvHeap();
+            bool ok = st != null && st.Mb >= HeapEnough;
+            Log(ok ? L("Tas de shaders NVIDIA réglé à ", "NVIDIA shader heap set to ") + st.Mb + L(" Mio (profil « Larp (shader heap) » du pilote). Les plantages 0x887A0005 qui en venaient sont réglés.", " MiB (driver profile \"Larp (shader heap)\"). The 0x887A0005 crashes it caused are gone.")
+                   : L("Tas de shaders NVIDIA : toujours trop petit après la commande (", "NVIDIA shader heap: still too small after the command (") + (st != null ? st.Text : "?") + L("). Lance-la à la main dans un PowerShell administrateur : ", "). Run it by hand from an Administrator PowerShell: ") + "\"" + exe + "\" nv-profile --mb " + HeapWanted);
+            return ok;
+        }
+
+        // ------------------------------------------------ the last run's crash
+        // launch.ps1 writes the game's output to logs\play.log (anew at each start) and does not keep the exit code, but
+        // a fatal stop ends with a "larp: ..." line. Each play.log is looked at once (its time is noted in the work
+        // folder). Returns the advice to show, or null.
+        public string LastCrashAdvice(HeapStatus heap)
+        {
+            string log = Path.Combine(S.InstallDir, "logs", "play.log");
+            if (!File.Exists(log)) return null;
+            string stamp = File.GetLastWriteTimeUtc(log).Ticks.ToString(CultureInfo.InvariantCulture);
+            string seen = Path.Combine(Work, "play-log-seen.txt");
+            try
+            {
+                if (File.Exists(seen) && File.ReadAllText(seen).Trim() == stamp) return null;
+                Directory.CreateDirectory(Work);
+                File.WriteAllText(seen, stamp);
+            }
+            catch { }
+            string tail;
+            try
+            {
+                using (var fs = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    fs.Seek(Math.Max(0, fs.Length - 65536), SeekOrigin.Begin);
+                    tail = new StreamReader(fs, Encoding.UTF8).ReadToEnd();
+                }
+            }
+            catch { return null; }
+            tail = Regex.Replace(tail, @"\x1b\[[0-9;]*m", "");
+            var lines = tail.Split('\n').Select(l => l.TrimEnd('\r')).ToList();
+            string fatal = lines.LastOrDefault(l => l.StartsWith("larp: ", StringComparison.Ordinal)
+                                                    && Regex.IsMatch(l, @"fail|error|panic|crash|fault|removed|hung|exception|0x[0-9A-Fa-f]{8}", RegexOptions.IgnoreCase));
+            string when = File.GetLastWriteTime(log).ToString(Lang.Fr ? "dd/MM HH:mm" : "MMM d, HH:mm", Lang.Fr ? CultureInfo.GetCultureInfo("fr-FR") : CultureInfo.GetCultureInfo("en-US"));
+            var gpu = Regex.Match(fatal ?? "", @"0x887A000([5-7])", RegexOptions.IgnoreCase);
+            if (gpu.Success || (fatal != null && fatal.IndexOf("device removed", StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                string code = gpu.Success ? "0x887A000" + gpu.Groups[1].Value : "0x887A0005";
+                string exitCode = code.EndsWith("5") ? "-2005270523" : code.EndsWith("6") ? "-2005270522" : "-2005270521";
+                string s = L("Le jeu a planté le ", "The game crashed on ") + when + L(" : carte graphique « device removed » (", ": graphics card \"device removed\" (") + code + L(", code de sortie ", ", exit code ") + exitCode + ").";
+                if (heap != null && heap.Mb < HeapEnough)
+                    s += L("\nCause connue : le tas de shaders NVIDIA est à ", "\nKnown cause: the NVIDIA shader heap is at ") + heap.Mb + L(" Mio. Le launcher propose de le passer à ", " MiB. The launcher offers to raise it to ") + HeapWanted + L(" Mio.", " MiB.");
+                else
+                    s += (heap != null ? L("\nLe tas de shaders NVIDIA est déjà à ", "\nThe NVIDIA shader heap is already at ") + heap.Mb + L(" Mio. ", " MiB. ") : "\n")
+                         + L("Autres causes : un profil NVIDIA Profile Inspector fait main qui vise larp.exe (le supprimer), un pilote ou un overclock instable, ou la mémoire vidéo pleine (essaie Series S). Pour un rapport de bug, ajoute LARP_D3D12_DRED = 1 dans launcher.ini : LARP notera la commande fautive.",
+                              "Other causes: a hand-made NVIDIA Profile Inspector profile naming larp.exe (delete it), an unstable driver or overclock, or full video memory (try Series S). For a bug report, add LARP_D3D12_DRED = 1 to launcher.ini: LARP then records the failing command.");
+                return s;
+            }
+            if (fatal != null)
+                return L("Le jeu s'est arrêté sur une erreur le ", "The game stopped on an error on ") + when + " :\n" + (fatal.Length > 300 ? fatal.Substring(0, 300) + "…" : fatal)
+                       + L("\nDétails : logs\\play.log dans le dossier LARP (à joindre à un rapport de bug sur le dépôt LARP).", "\nDetails: logs\\play.log in the LARP folder (attach it to a bug report on the LARP repository).");
+            return null;
         }
 
         [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
@@ -1227,7 +1379,7 @@ namespace LarpLauncher
                 Task.Run(() => { U.PurgeTrash(); Updater.CleanupSelf(); });
                 if (S.SelfUpdate) CheckSelf();
                 if (U.ReadInstalled() == null) { FirstInstall(); return; }
-                CheckAndUpdate(false, S.AutoUpdate);
+                CheckAndUpdate(false, S.AutoUpdate, HealthChecks);
             };
         }
 
@@ -1403,7 +1555,7 @@ namespace LarpLauncher
             }));
         }
 
-        void CheckAndUpdate(bool forceFull, bool install)
+        void CheckAndUpdate(bool forceFull, bool install, Action then = null)
         {
             if (busy) return;
             SetBusy(true);
@@ -1443,7 +1595,54 @@ namespace LarpLauncher
                     MessageBox.Show(this, L("LARP est installé. Il reste à lui indiquer le jeu : choisis game_scarlett_master.exe dans le dossier de ta copie du jeu.", "LARP is installed. One step left: select game_scarlett_master.exe in the folder of your copy of the game."), Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
                     PickGameDir();
                 }
+                if (then != null) then();
             }));
+        }
+
+        // After the update check (larp.exe must not be replaced while `larp.exe nv-profile` runs): what stopped the
+        // last run, and NVIDIA's shader heap.
+        void HealthChecks()
+        {
+            var inst = U.ReadInstalled();
+            if (inst == null || busy) return;
+            bool nv = S.NvidiaHeapCheck && inst.Flavor == "nvidia";
+            SetBusy(true);
+            Task.Run(() =>
+            {
+                var heap = nv ? U.NvHeap() : null;
+                return Tuple.Create(heap, U.LastCrashAdvice(heap));
+            }).ContinueWith(t => Ui(() =>
+            {
+                SetBusy(false);
+                if (t.Exception != null) return;
+                var heap = t.Result.Item1;
+                string advice = t.Result.Item2;
+                if (advice != null)
+                {
+                    AddLog(advice);
+                    lblStatus.Text = advice.Split('\n')[0];
+                }
+                if (heap != null && heap.Mb < Updater.HeapEnough) AskFixHeap(heap);
+            }));
+        }
+
+        void AskFixHeap(Updater.HeapStatus heap)
+        {
+            AddLog(L("Tas de shaders NVIDIA : ", "NVIDIA shader heap: ") + heap.Mb + L(" Mio", " MiB") + (heap.Set ? "" : L(" (valeur par défaut du pilote)", " (the driver's default)"))
+                   + L(" — trop petit pour LARP : cause des plantages « device removed » (0x887A0005).", " — too small for LARP: it causes \"device removed\" crashes (0x887A0005)."));
+            var r = MessageBox.Show(this,
+                L("Le tas de shaders NVIDIA est à ", "NVIDIA's shader heap is at ") + heap.Mb + L(" Mio", " MiB") + (heap.Set ? "" : L(" (la valeur par défaut du pilote)", " (the driver's default)")) + ".\n" +
+                L("Avec LARP, c'est la cause connue des plantages « device removed » (0x887A0005, code de sortie -2005270523).\n\n", "With LARP, that is the known cause of \"device removed\" crashes (0x887A0005, exit code -2005270523).\n\n") +
+                L("Le régler à 2048 Mio maintenant ?\nWindows va demander les droits administrateur, une seule fois : le launcher lance la commande que LARP recommande,\n", "Raise it to 2048 MiB now?\nWindows asks for Administrator rights, once: the launcher runs the command LARP recommends,\n") +
+                "larp.exe nv-profile --mb 2048\n\n" +
+                L("Le réglage reste dans le pilote : pas besoin de le refaire à chaque mise à jour de LARP.", "The setting stays in the driver: no need to do it again after each LARP update."),
+                Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (r != DialogResult.Yes)
+            {
+                AddLog(L("Pas changé. Le launcher reposera la question à la prochaine ouverture (nvidia_heap_check = 0 dans launcher.ini pour ne plus vérifier).", "Not changed. The launcher asks again next time (nvidia_heap_check = 0 in launcher.ini to stop checking)."));
+                return;
+            }
+            Run(() => U.FixNvHeap(), null);
         }
 
         static string ShortDate(string iso)
@@ -1477,7 +1676,7 @@ namespace LarpLauncher
         static string L(string fr, string en) { return Lang.T(fr, en); }
 
         // This launcher's version, compared with the tags of its own releases for self-update.
-        public const string Version = "1.5.0";
+        public const string Version = "1.6.0";
 
         [STAThread]
         static int Main(string[] args)
@@ -1489,7 +1688,7 @@ namespace LarpLauncher
             string logPath = Path.Combine(exeDir, "launcher.log");
 
             // Headless: LarpLauncher.exe --update [--full] | --check | --restore | --clear-cache   [--install-dir DIR]
-            bool headless = false, full = false, checkOnly = false, restore = false, clearCache = false, applyEnv = false, selfUpdate = false;
+            bool headless = false, full = false, checkOnly = false, restore = false, clearCache = false, applyEnv = false, selfUpdate = false, fixHeap = false;
             for (int i = 0; i < args.Length; i++)
             {
                 switch (args[i].ToLowerInvariant())
@@ -1501,8 +1700,23 @@ namespace LarpLauncher
                     case "--clear-cache": clearCache = true; break;
                     case "--apply-env": applyEnv = true; break;
                     case "--self-update": selfUpdate = true; break;
+                    case "--fix-nv-heap": fixHeap = true; break;
                     case "--install-dir": if (i + 1 < args.Length) s.InstallDir = args[++i]; break;
                 }
+            }
+            if (fixHeap)
+            {
+                AttachConsole(-1);
+                var u = new Updater(s);
+                u.Log = m => { Console.WriteLine(m); try { File.AppendAllText(logPath, DateTime.Now.ToString("s") + "  " + m + "\r\n"); } catch { } };
+                try
+                {
+                    var st = u.NvHeap();
+                    if (st == null) { u.Log(L("Tas de shaders NVIDIA : illisible (pas de carte NVIDIA, ou un larp.exe sans la commande nv-profile).", "NVIDIA shader heap: cannot be read (no NVIDIA card, or a larp.exe without the nv-profile command).")); return 1; }
+                    if (st.Mb >= Updater.HeapEnough) { u.Log(L("Tas de shaders NVIDIA déjà à ", "NVIDIA shader heap already at ") + st.Mb + L(" Mio.", " MiB.")); return 0; }
+                    return u.FixNvHeap() ? 0 : 1;
+                }
+                catch (Exception ex) { u.Log(L("ERREUR : ", "ERROR: ") + ex.Message); return 1; }
             }
             if (selfUpdate)
             {
