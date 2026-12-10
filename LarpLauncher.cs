@@ -208,15 +208,19 @@ namespace LarpLauncher
             return CompareSuffix(Suffix, o.Suffix);
         }
 
-        static bool IsPre(string suffix) { return Regex.IsMatch(suffix, @"^(rc|alpha|beta|pre|preview|dev)(\b|\d)", RegexOptions.IgnoreCase); }
+        static bool IsPre(string suffix) { return Regex.IsMatch(suffix, @"^(rc|alpha|beta|pre|preview|dev|test)(\b|\d)", RegexOptions.IgnoreCase); }
 
+        // A test build (v1.3.1-rc.3-test1): "Test build, not a release", usually one larp.exe over the previous rc.
+        public bool IsTest { get { return Regex.IsMatch(Suffix, @"(^|[.\-])test\d*($|[.\-])", RegexOptions.IgnoreCase); } }
+
+        // rc.2 < rc.3-test1 < rc.3: a trailing pre-release part (-test1, -rc.1) puts a suffix before the shorter one.
         static int CompareSuffix(string a, string b)
         {
-            var pa = a.Split('.'); var pb = b.Split('.');
+            var pa = a.Split('.', '-'); var pb = b.Split('.', '-');
             for (int i = 0; i < Math.Max(pa.Length, pb.Length); i++)
             {
-                if (i >= pa.Length) return -1;
-                if (i >= pb.Length) return 1;
+                if (i >= pa.Length) return IsPre(pb[i]) ? 1 : -1;
+                if (i >= pb.Length) return IsPre(pa[i]) ? -1 : 1;
                 int na, nb;
                 int c = (int.TryParse(pa[i], out na) && int.TryParse(pb[i], out nb)) ? na.CompareTo(nb) : string.CompareOrdinal(pa[i], pb[i]);
                 if (c != 0) return c;
@@ -661,7 +665,9 @@ namespace LarpLauncher
         public Plan MakePlan(List<Release> all, Installed inst, bool forceFull)
         {
             string flavor = inst != null ? inst.Flavor : FreshFlavor();
-            var eligible = all.Where(r => (S.IncludePrerelease || !r.Prerelease) && r.Find(flavor, true) != null)
+            // Test builds are never offered, even with include_prerelease: each one is a single larp.exe meant for
+            // one earlier rc (v1.3.1-rc.3-test1 over rc.2), and the next rc carries what it tested.
+            var eligible = all.Where(r => (S.IncludePrerelease || !r.Prerelease) && !r.Version.IsTest && r.Find(flavor, true) != null)
                               .OrderByDescending(r => r.Version).ToList();
             if (eligible.Count == 0) return null;
             var latest = eligible[0];
@@ -1676,7 +1682,7 @@ namespace LarpLauncher
         static string L(string fr, string en) { return Lang.T(fr, en); }
 
         // This launcher's version, compared with the tags of its own releases for self-update.
-        public const string Version = "1.6.0";
+        public const string Version = "1.6.1";
 
         [STAThread]
         static int Main(string[] args)

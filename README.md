@@ -112,7 +112,7 @@ The launcher creates `launcher.ini` next to the exe the first time it runs.
 | `api_url` | LARP's GitHub releases API (`larpcity/larp`) | the releases API to read first: GitHub, or any Forgejo/Gitea `/api/v1/repos/<owner>/<repo>/releases` URL |
 | `fallback_api_url` | GTA HUB mirror releases API | used when `api_url` fails or lists no release; empty = no fallback |
 | `flavor` | `auto` | `auto` (read from `BUILD.txt` or the graphics card), `nvidia` or `amd` |
-| `include_prerelease` | `0` | `1` to also take pre-releases (the `-amd` test builds) |
+| `include_prerelease` | `0` | `1` to also take pre-releases (`-rc.N`, `-amd`, `-arc`). Test builds (`-testN`, a single `larp.exe` for one earlier rc) are never taken |
 | `auto_update` | `1` | check and install updates when the launcher opens |
 | `close_on_play` | `1` | close the launcher once the game starts |
 | `require_hash` | `0` | `1` to refuse a zip whose SHA-256 is missing from the release notes |
