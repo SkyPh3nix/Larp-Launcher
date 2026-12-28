@@ -70,13 +70,22 @@ namespace LarpLauncher
         // Any LARP_* key written in launcher.ini, passed to the game as is (launch.ps1 itself wipes LARP_* from the shell).
         public List<KeyValuePair<string, string>> LarpEnv = new List<KeyValuePair<string, string>>();
 
-        // What the game gets on top of launch.ps1's own switches.
-        public List<KeyValuePair<string, string>> GameEnv()
+        // Since v1.4-rc.2 LARP keeps 2 of its N compile places for what the game is waiting for (URGENT_RESERVE in
+        // larp-gpu/src/pipeline/make.rs): with LARP_PRELOAD_THREADS=6 only 4 queued shaders compile at once.
+        static readonly Ver ReserveSince = Ver.Parse("v1.4-rc.2");
+        static int Reserve(Ver larp) { return larp != null && larp.CompareTo(ReserveSince) >= 0 ? 2 : 0; }
+
+        // The LARP_PRELOAD_THREADS that really compiles `wanted` shaders at once, and how many a given value compiles.
+        public static int WorkersToAsk(int wanted, Ver larp) { return wanted <= 1 ? 1 : Math.Min(32, wanted + Reserve(larp)); }
+        public static int WorkersAtOnce(int asked, Ver larp) { return Math.Max(1, asked - Reserve(larp)); }
+
+        // What the game gets on top of launch.ps1's own switches; `larp` is the installed version.
+        public List<KeyValuePair<string, string>> GameEnv(Ver larp)
         {
             var env = LarpEnv.Where(kv => !string.Equals(kv.Key, "LARP_PRELOAD_THREADS", StringComparison.OrdinalIgnoreCase)).ToList();
             int n;
             if (int.TryParse(CompileThreads, out n) && n >= 1 && n <= 32)
-                env.Insert(0, new KeyValuePair<string, string>("LARP_PRELOAD_THREADS", n.ToString(CultureInfo.InvariantCulture)));
+                env.Insert(0, new KeyValuePair<string, string>("LARP_PRELOAD_THREADS", WorkersToAsk(n, larp).ToString(CultureInfo.InvariantCulture)));
             return env;
         }
 
@@ -157,8 +166,10 @@ namespace LarpLauncher
             sb.AppendLine("auto_clear_cache = " + B(AutoClearCache));
             sb.AppendLine("; auto (follows the Windows language), en or fr.");
             sb.AppendLine("language = " + Language);
-            sb.AppendLine("; Shader/pipeline compile workers (LARP_PRELOAD_THREADS). auto = LARP's own choice, capped by RAM:");
+            sb.AppendLine("; Shaders compiled at once (LARP_PRELOAD_THREADS). auto = LARP's own choice, capped by RAM:");
             sb.AppendLine(";   4 up to 16 GB, 6 up to 24 GB, 12 up to 32 GB. A number (1-32) lifts the cap; each worker adds ~0.5 GB.");
+            sb.AppendLine(";   Since v1.4 LARP keeps 2 of its workers for what the game waits for: auto really compiles 2 fewer at once,");
+            sb.AppendLine(";   and for a number the launcher asks LARP for 2 more, so that many really compile.");
             sb.AppendLine("compile_threads = " + CompileThreads);
             sb.AppendLine("; 1 = look for a newer LarpLauncher.exe at start and offer to install it (SHA-256 checked).");
             sb.AppendLine("self_update = " + B(SelfUpdate));
@@ -345,6 +356,12 @@ namespace LarpLauncher
         const string EnvBegin = "# >>> LarpLauncher: switches from launcher.ini, rewritten at each launch and update. Edit launcher.ini, not this.";
         const string EnvEnd = "# <<< LarpLauncher";
 
+        public List<KeyValuePair<string, string>> GameEnv()
+        {
+            var inst = ReadInstalled();
+            return S.GameEnv(inst != null ? inst.Version : null);
+        }
+
         // bin\launch.ps1 starts by deleting every LARP_* variable it inherits, and each LARP update replaces the file, so
         // the launcher's switches are written as a block right after that wipe, and the block is rewritten at each
         // launch and after each update (also covering series-x.cmd / series-s.cmd started by hand). Returns false when
@@ -365,7 +382,7 @@ namespace LarpLauncher
                 int e = lines.FindIndex(b, l => l == EnvEnd);
                 lines.RemoveRange(b, (e >= 0 ? e : b) - b + 1);
             }
-            var env = S.GameEnv();
+            var env = GameEnv();
             int anchor = lines.FindIndex(l => Regex.IsMatch(l, @"Get-ChildItem\s+env:LARP_\*.*Remove-Item", RegexOptions.IgnoreCase));
             if (anchor < 0)
             {
@@ -1253,6 +1270,13 @@ namespace LarpLauncher
         CheckBox chkAuto, chkClose, chkCache;
         ComboBox cmbThreads;
 
+        // What is left of LARP's default (AutoThreads) for the queue once LARP's own reserve is taken (Settings.WorkersAtOnce).
+        int AutoAtOnce()
+        {
+            var inst = U.ReadInstalled();
+            return Settings.WorkersAtOnce(AutoThreads(), inst != null ? inst.Version : null);
+        }
+
         // LARP's default (docs/environment-variables.md, LARP_PRELOAD_THREADS): 75% of logical processors (2-24),
         // capped by installed memory: 4 up to 16 GB, 6 up to 24 GB, 12 up to 32 GB, 16 up to 64 GB, 24 above.
         static int AutoThreads()
@@ -1368,7 +1392,7 @@ namespace LarpLauncher
             var lblThreads = new Label { Text = L("Compilation des shaders :", "Shader compiling:"), AutoSize = true, Location = new Point(18, 297), ForeColor = Dim };
             Controls.Add(lblThreads);
             cmbThreads = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(lblThreads.Right + 8, 293), Width = 110, FlatStyle = FlatStyle.Flat, BackColor = Panel2, ForeColor = Fg };
-            cmbThreads.Items.Add("Auto (" + AutoThreads() + ")");
+            cmbThreads.Items.Add("Auto (" + AutoAtOnce() + ")");
             foreach (var n in new[] { 2, 4, 6, 8, 10, 12, 16 }) cmbThreads.Items.Add(n.ToString(CultureInfo.InvariantCulture));
             int cur;
             int idx = int.TryParse(S.CompileThreads, out cur) ? cmbThreads.Items.IndexOf(cur.ToString(CultureInfo.InvariantCulture)) : 0;
@@ -1379,14 +1403,14 @@ namespace LarpLauncher
                 S.CompileThreads = cmbThreads.SelectedIndex == 0 ? "auto" : (string)cmbThreads.SelectedItem;
                 S.Save();
                 try { U.ApplyGameEnv(); } catch (Exception ex) { AddLog("launch.ps1: " + ex.Message); }
-                AddLog(L("Threads de compilation : ", "Compile threads: ") + (S.CompileThreads == "auto" ? AutoThreads() + " (auto)" : S.CompileThreads)
+                AddLog(L("Threads de compilation : ", "Compile threads: ") + (S.CompileThreads == "auto" ? AutoAtOnce() + " (auto)" : S.CompileThreads)
                        + L(" — pris en compte au prochain lancement du jeu.", " — used from the next game launch."));
             };
             Controls.Add(cmbThreads);
             var lblRam = new Label { Text = L("threads  ·  ≈ +0,5 Go de RAM chacun", "threads  ·  ≈ +0.5 GB RAM each"), AutoSize = true, Location = new Point(cmbThreads.Right + 10, 297), ForeColor = Dim };
             Controls.Add(lblRam);
-            tip.SetToolTip(cmbThreads, L("Nombre de shaders compilés en même temps (LARP_PRELOAD_THREADS).\nAuto : choix de LARP, limité par la RAM (4 jusqu'à 16 Go, 6 jusqu'à 24 Go, 12 jusqu'à 32 Go).\nPlus de threads = compilation plus rapide, mais chaque thread prend ~0,5 Go de RAM en plus.",
-                                         "How many shaders compile at once (LARP_PRELOAD_THREADS).\nAuto: LARP's choice, capped by RAM (4 up to 16 GB, 6 up to 24 GB, 12 up to 32 GB).\nMore threads = faster compiling, but each thread takes ~0.5 GB more RAM."));
+            tip.SetToolTip(cmbThreads, L("Nombre de shaders compilés en même temps (LARP_PRELOAD_THREADS).\nAuto : choix de LARP, limité par la RAM (4 jusqu'à 16 Go, 6 jusqu'à 24 Go, 12 jusqu'à 32 Go).\nDepuis LARP 1.4, 2 threads sont réservés à ce que le jeu attend : Auto en compile donc 2 de moins,\net pour un nombre choisi ici le launcher en demande 2 de plus à LARP.\nPlus de threads = compilation plus rapide, mais chaque thread prend ~0,5 Go de RAM en plus.",
+                                         "How many shaders compile at once (LARP_PRELOAD_THREADS).\nAuto: LARP's choice, capped by RAM (4 up to 16 GB, 6 up to 24 GB, 12 up to 32 GB).\nSince LARP 1.4, 2 threads are kept for what the game waits for: Auto compiles 2 fewer,\nand for a number chosen here the launcher asks LARP for 2 more.\nMore threads = faster compiling, but each thread takes ~0.5 GB more RAM."));
 
             txtLog = new TextBox
             {
@@ -1699,7 +1723,7 @@ namespace LarpLauncher
         static string L(string fr, string en) { return Lang.T(fr, en); }
 
         // This launcher's version, compared with the tags of its own releases for self-update.
-        public const string Version = "1.7.0";
+        public const string Version = "1.7.1";
 
         [STAThread]
         static int Main(string[] args)
@@ -1762,7 +1786,7 @@ namespace LarpLauncher
                 var u = new Updater(s);
                 u.Log = m => { Console.WriteLine(m); try { File.AppendAllText(logPath, DateTime.Now.ToString("s") + "  " + m + "\r\n"); } catch { } };
                 bool ok = u.ApplyGameEnv();
-                u.Log("launch.ps1: " + (ok ? string.Join(", ", s.GameEnv().Select(kv => kv.Key + "=" + kv.Value).ToArray()) : "?"));
+                u.Log("launch.ps1: " + (ok ? string.Join(", ", u.GameEnv().Select(kv => kv.Key + "=" + kv.Value).ToArray()) : "?"));
                 return ok ? 0 : 1;
             }
             if (clearCache)

@@ -69,6 +69,8 @@ LARP compiles shaders with a number of workers it picks from your RAM: **4 up to
 
 The **Shader compiling** drop-down (`compile_threads` in `launcher.ini`) sets `LARP_PRELOAD_THREADS` to lift this cap. Each worker adds about 0.5 GB of RAM while compiling, so raise it only if you have free memory.
 
+Since LARP v1.4, 2 of these workers are kept for what the game is waiting for: with `LARP_PRELOAD_THREADS=6`, only 4 shaders of the queue compile at once. The launcher asks for 2 more than the number you choose, so 6 really means 6. `auto` stays LARP's own choice (2 at once on a 16 GB PC).
+
 `bin\launch.ps1` deletes every `LARP_*` variable it inherits, and each update replaces it. So the launcher writes its switches as a marked block right after that line, and rewrites the block at each launch and after each update. Any other `LARP_*` key in `launcher.ini` (for example `LARP_HDR = 1`) is passed to the game the same way. Starting `series-x.cmd` by hand keeps them too.
 
 ### No LARP yet?
