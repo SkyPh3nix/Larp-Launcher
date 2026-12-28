@@ -1,4 +1,4 @@
-// LarpLauncher - launcher with auto-update for LARP (gamingwithhomie/larp, via the GTA HUB Forgejo mirror).
+// LarpLauncher - launcher with auto-update for LARP (larpcity/larp on git.larpcity.xyz, GTA HUB mirror as fallback).
 //
 // Updating LARP is "extract the zip over the install", but the zips carry a top folder (Larp\...) next to a
 // loose INSTALL-UPDATE.txt, so extracting into the Larp folder itself yields Larp\Larp\. This launcher finds the
@@ -48,11 +48,12 @@ namespace LarpLauncher
     class Settings
     {
         public string InstallDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CNF-Larp", "Larp");
-        // LARP's own releases (github.com/gamingwithhomie/larp now lives at larpcity/larp), then the GTA HUB mirror,
-        // which copies them some time later, as a fallback.
+        // LARP's own releases live on git.larpcity.xyz since December 2026. The old GitHub repository answers 451 (legal
+        // takedown) and the GTA HUB mirror, which copied it, stopped at v1.3.1-rc.3: it is only the fallback.
+        public const string LarpCityApi = "https://git.larpcity.xyz/api/v1/repos/larpcity/larp/releases?limit=30";
         public const string GitHubApi = "https://api.github.com/repos/larpcity/larp/releases?per_page=30";
         public const string MirrorApi = "https://git.gtahub.st/api/v1/repos/github/gamingwithhomie--larp/releases?limit=30";
-        public string ApiUrl = GitHubApi;
+        public string ApiUrl = LarpCityApi;
         public string FallbackApiUrl = MirrorApi;
         public string Flavor = "auto";          // auto | nvidia | amd
         public bool IncludePrerelease = false;
@@ -116,12 +117,12 @@ namespace LarpLauncher
                         break;
                 }
             }
-            // launcher.ini from v1.0-v1.2 holds the mirror as api_url and no fallback: move it to GitHub first,
-            // mirror second, and write the file so the new keys are visible.
-            if (!sawFallback && s.ApiUrl == MirrorApi)
+            // An older launcher's default source: the mirror without a fallback (v1.0-v1.2), GitHub (v1.3-v1.6). Move it
+            // to LARP's new home and write the file. An address the user chose is left alone.
+            if ((!sawFallback && s.ApiUrl == MirrorApi) || s.ApiUrl == GitHubApi)
             {
-                s.ApiUrl = GitHubApi;
-                s.FallbackApiUrl = MirrorApi;
+                s.ApiUrl = LarpCityApi;
+                if (!sawFallback) s.FallbackApiUrl = MirrorApi;
                 s.Save();
             }
             return s;
@@ -136,9 +137,9 @@ namespace LarpLauncher
             sb.AppendLine("; LarpLauncher settings. ; starts a comment.");
             sb.AppendLine("; Folder of the LARP install (the one holding bin\\larp.exe and series-x.cmd).");
             sb.AppendLine("install_dir = " + InstallDir);
-            sb.AppendLine("; Releases API to read first (GitHub or Forgejo/Gitea): LARP's own GitHub releases by default.");
+            sb.AppendLine("; Releases API to read first (GitHub or Forgejo/Gitea): LARP's own site by default.");
             sb.AppendLine("api_url = " + ApiUrl);
-            sb.AppendLine("; Used when api_url fails or lists no release (taken down, outage, GitHub request limit). Empty = none.");
+            sb.AppendLine("; Used when api_url fails or lists no release (taken down, outage). Empty = none.");
             sb.AppendLine("fallback_api_url = " + FallbackApiUrl);
             sb.AppendLine("; auto (read from BUILD.txt), nvidia or amd.");
             sb.AppendLine("flavor = " + Flavor);
@@ -287,6 +288,7 @@ namespace LarpLauncher
         public bool Full;
         public string Hash;
         public string Why;
+        public bool SourceBehind;   // the source's newest release is older than the install: a mirror that stopped
         public string CacheFullAt;  // first release between installed and latest whose notes say the cache is FULLY invalid
     }
 
@@ -402,6 +404,7 @@ namespace LarpLauncher
             string host;
             try { host = new Uri(url).Host.ToLowerInvariant(); } catch { return url; }
             if (host == "api.github.com" || host == "github.com") return "GitHub";
+            if (host == "git.larpcity.xyz") return "LarpCity";
             if (host.EndsWith("gtahub.st")) return L("miroir GTA HUB", "GTA HUB mirror");
             return host;
         }
@@ -429,8 +432,8 @@ namespace LarpLauncher
             }
         }
 
-        // GitHub (the project's own releases) first; the GTA HUB mirror when GitHub fails or lists nothing
-        // (repository taken down, outage, request limit).
+        // api_url (the project's own releases) first; fallback_api_url when it fails or lists nothing (repository taken
+        // down, outage, request limit).
         public List<Release> FetchReleases()
         {
             var urls = new List<string> { ListUrl(S.ApiUrl) };
@@ -674,7 +677,12 @@ namespace LarpLauncher
             var plan = new Plan { Release = latest };
 
             Ver cur = inst != null ? inst.Version : null;
-            if (!forceFull && cur != null && cur.CompareTo(latest.Version) >= 0) return plan; // Asset null = nothing to do
+            if (!forceFull && cur != null && cur.CompareTo(latest.Version) >= 0)
+            {
+                // Older than the install: this source is behind (a mirror that stopped), so it cannot say "up to date".
+                plan.SourceBehind = cur.CompareTo(latest.Version) > 0 && cur.Suffix.Length == 0;
+                return plan; // Asset null = nothing to do
+            }
 
             bool full = forceFull || cur == null || eligible.Count < 2 || !cur.SameAs(eligible[1].Version)
                         || latest.Find(flavor, false) == null;
@@ -750,14 +758,22 @@ namespace LarpLauncher
                 }
             }
             catch { return null; }
-            // "larp.exe: in no profile, shader heap not set (the driver's 512 MiB)"
-            var heapLines = output.Split('\n').Select(l => l.Trim()).Where(l => l.IndexOf("shader heap", StringComparison.OrdinalIgnoreCase) >= 0).ToList();
-            var line = heapLines.FirstOrDefault(l => Regex.IsMatch(l, @"\d+\s*MiB")) ?? heapLines.FirstOrDefault();
-            if (line == null) return null;
-            bool notSet = line.IndexOf("not set", StringComparison.OrdinalIgnoreCase) >= 0;
-            var sizes = Regex.Matches(line, @"(\d+)\s*MiB").Cast<Match>().Select(m => int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture)).ToList();
-            if (!notSet && sizes.Count == 0) return null;
-            return new HeapStatus { Mb = notSet ? 512 : sizes.Min(), Set = !notSet, Text = line };
+            return ParseHeap(output);
+        }
+
+        // v1.3: "larp.exe: in no profile, shader heap not set (the driver's 512 MiB)", or "..., shader heap 2048 MiB (0x80000000)".
+        // v1.4 goes on with ", dxcache dir not set (driver default), ...", so only the words right after "shader heap" count.
+        public static HeapStatus ParseHeap(string output)
+        {
+            HeapStatus found = null;
+            foreach (var line in output.Split('\n').Select(l => l.Trim()))
+                foreach (Match m in Regex.Matches(line, @"shader heap\s+(?:(\d+)\s*MiB|(not set))", RegexOptions.IgnoreCase))
+                {
+                    bool set = m.Groups[1].Success;
+                    int mb = set ? int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) : 512;
+                    if (found == null || mb < found.Mb) found = new HeapStatus { Mb = mb, Set = set, Text = line };
+                }
+            return found;
         }
 
         // Runs `larp.exe nv-profile --mb 2048` elevated: Windows asks for Administrator rights once. False when the
@@ -1292,11 +1308,11 @@ namespace LarpLauncher
                 ForeColor = Dim, BackColor = Bg, LinkColor = Fg, ActiveLinkColor = Accent, VisitedLinkColor = Fg, LinkBehavior = LinkBehavior.HoverUnderline
             };
             sub.Links.Clear();
-            sub.Links.Add(sub.Text.IndexOf("gamingwithhomie", StringComparison.Ordinal), "gamingwithhomie".Length, "https://github.com/gamingwithhomie/larp");
+            sub.Links.Add(sub.Text.IndexOf("gamingwithhomie", StringComparison.Ordinal), "gamingwithhomie".Length, "https://git.larpcity.xyz/larpcity/larp");
             sub.LinkClicked += (o, e) => { try { Process.Start((string)e.Link.LinkData); } catch { } };
             var subTip = new ToolTip();
-            subTip.SetToolTip(sub, L("LARP est le fork communautaire de gamingwithhomie (github.com/larpcity/larp).\nLes releases sont téléchargées depuis GitHub, ou depuis le miroir GTA HUB\n(git.gtahub.st/github/gamingwithhomie--larp) si GitHub ne répond pas.",
-                                     "LARP is gamingwithhomie's Community Enhanced Fork (github.com/larpcity/larp).\nReleases are downloaded from GitHub, or from the GTA HUB mirror\n(git.gtahub.st/github/gamingwithhomie--larp) when GitHub does not answer."));
+            subTip.SetToolTip(sub, L("LARP est le fork communautaire de gamingwithhomie (git.larpcity.xyz/larpcity/larp).\nLes releases sont téléchargées depuis ce site, ou depuis le miroir GTA HUB\n(git.gtahub.st/github/gamingwithhomie--larp) s'il ne répond pas.",
+                                     "LARP is gamingwithhomie's Community Enhanced Fork (git.larpcity.xyz/larpcity/larp).\nReleases are downloaded from that site, or from the GTA HUB mirror\n(git.gtahub.st/github/gamingwithhomie--larp) when it does not answer."));
             lblInstalled = new Label { AutoSize = true, Location = new Point(300, 18) };
             lblLatest = new Label { AutoSize = true, Location = new Point(300, 40), ForeColor = Dim };
             lnkSelf = new LinkLabel
@@ -1576,9 +1592,10 @@ namespace LarpLauncher
                 {
                     if (plan == null) { lblLatest.Text = L("Dernière : aucune pour cette carte", "Latest: none for this graphics card"); return; }
                     lastLatest = plan.Release;
-                    lblLatest.Text = L("Dernière : ", "Latest: ") + plan.Release.Version.Tag + "  (" + ShortDate(plan.Release.Published) + ")  · " + (U.LastSource == "GitHub" ? "GitHub" : L("miroir", "mirror"));
+                    lblLatest.Text = L("Dernière : ", "Latest: ") + plan.Release.Version.Tag + "  (" + ShortDate(plan.Release.Published) + ")  · " + (U.LastSource == L("miroir GTA HUB", "GTA HUB mirror") ? L("miroir", "mirror") : U.LastSource);
                 });
                 if (plan == null) { U.Log(L("Aucune release avec une archive pour cette carte.", "No release has an archive for this graphics card.")); return; }
+                if (plan.SourceBehind) { string behind = Program.BehindText(U.LastSource, plan.Release.Version.Tag); U.Log(behind); U.Progress(100, behind); return; }
                 if (plan.Asset == null) { U.Progress(100, L("À jour (", "Up to date (") + plan.Release.Version.Tag + ")"); return; }
                 U.Log(L("Mise à jour disponible : ", "Update available: ") + plan.Release.Version.Tag + " — " + plan.Why);
                 if (!install) { U.Progress(0, L("Mise à jour ", "Update ") + plan.Release.Version.Tag + L(" disponible : clique sur « Vérifier les mises à jour »", " available: click \"Check for updates\"")); return; }
@@ -1682,7 +1699,7 @@ namespace LarpLauncher
         static string L(string fr, string en) { return Lang.T(fr, en); }
 
         // This launcher's version, compared with the tags of its own releases for self-update.
-        public const string Version = "1.6.1";
+        public const string Version = "1.7.0";
 
         [STAThread]
         static int Main(string[] args)
@@ -1770,6 +1787,11 @@ namespace LarpLauncher
             return 0;
         }
 
+        public static string BehindText(string source, string tag)
+        {
+            return L("Impossible de savoir si LARP est à jour : ", "Cannot tell whether LARP is up to date: ") + source + L(" s'arrête à ", " stops at ") + tag + L(", plus ancien que ta version.", ", older than your version.");
+        }
+
         static int Headless(Settings s, bool full, bool checkOnly, string logPath)
         {
             AttachConsole(-1);
@@ -1788,6 +1810,7 @@ namespace LarpLauncher
                 var plan = u.MakePlan(u.FetchReleases(), inst, full);
                 if (plan == null) { log(L("Aucune release pour cette carte.", "No release for this graphics card.")); return 3; }
                 log(L("Dernière : ", "Latest: ") + plan.Release.Version.Tag + "  (" + u.LastSource + ")");
+                if (plan.SourceBehind) { log(BehindText(u.LastSource, plan.Release.Version.Tag)); return 0; }
                 if (plan.Asset == null) { log(L("À jour.", "Up to date.")); return 0; }
                 log(L("À faire : ", "To do: ") + plan.Asset.Name + " — " + plan.Why + (plan.Hash != null ? L("  (SHA-256 attendu ", "  (expected SHA-256 ") + plan.Hash + ")" : ""));
                 if (plan.CacheFullAt != null)
